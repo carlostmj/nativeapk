@@ -5,6 +5,9 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use na_packager::StubManifest;
+use na_runtime::{gl_attach_window, gl_detach_window, gl_render_frame};
+
+use crate::mode::StubRenderMode;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -41,7 +44,10 @@ const FW_NORMAL: i32 = 400;
 const DEFAULT_CHARSET: DWORD = 1;
 const CLEARTYPE_QUALITY: DWORD = 5;
 const GWLP_USERDATA: i32 = -21;
+const WM_ERASEBKGND: UINT = 0x0014;
 const WM_NCCREATE: UINT = 0x0081;
+const PM_REMOVE: UINT = 0x0001;
+const WM_QUIT: UINT = 0x0012;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
 
 #[repr(C)]
@@ -114,6 +120,7 @@ struct MSG {
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     fn AttachConsole(dwProcessId: DWORD) -> BOOL;
+    fn Sleep(dwMilliseconds: DWORD);
 }
 
 #[link(name = "user32")]
@@ -136,6 +143,13 @@ extern "system" {
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     fn UpdateWindow(hWnd: HWND) -> BOOL;
     fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
     fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
@@ -198,9 +212,14 @@ pub fn attach_parent_console() {
 pub struct WindowData {
     pub manifest: StubManifest,
     pub vm_summary: String,
+    pub render_mode: StubRenderMode,
 }
 
-pub fn show_app_window(manifest: &StubManifest, vm_summary: &str) -> Result<(), String> {
+pub fn show_app_window(
+    manifest: &StubManifest,
+    vm_summary: &str,
+    render_mode: StubRenderMode,
+) -> Result<(), String> {
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("NativeAPKStubWindow");
@@ -226,10 +245,15 @@ pub fn show_app_window(manifest: &StubManifest, vm_summary: &str) -> Result<(), 
             return Err("falha ao registrar classe de janela Win32".into());
         }
 
-        let title = to_wide(&format!("{} — NativeAPK", manifest.app_name));
+        let title_suffix = match render_mode {
+            StubRenderMode::CardGdi => "NativeAPK",
+            StubRenderMode::OpenGlSurface => "NativeAPK [OpenGL Hardware]",
+        };
+        let title = to_wide(&format!("{} — {title_suffix}", manifest.app_name));
         let data_ptr = Box::into_raw(Box::new(WindowData {
             manifest: manifest.clone(),
             vm_summary: vm_summary.to_string(),
+            render_mode,
         }));
 
         let hwnd = CreateWindowExW(
@@ -256,10 +280,35 @@ pub fn show_app_window(manifest: &StubManifest, vm_summary: &str) -> Result<(), 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
+        let gl_attached = if render_mode == StubRenderMode::OpenGlSurface {
+            gl_attach_window(hwnd)
+        } else {
+            false
+        };
+
         let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if gl_attached {
+            let mut phase = 0.0f32;
+            'gl_loop: loop {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        break 'gl_loop;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let mut client: RECT = zeroed();
+                GetClientRect(hwnd, &mut client);
+                gl_render_frame(client.right - client.left, client.bottom - client.top, phase);
+                phase += 0.035;
+                Sleep(16);
+            }
+            gl_detach_window();
+        } else {
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         DeleteObject(bg_brush);
@@ -282,6 +331,14 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN if wparam == VK_ESCAPE => {
             PostQuitMessage(0);
             0
+        }
+        WM_ERASEBKGND => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+            if !ptr.is_null() && (*ptr).render_mode == StubRenderMode::OpenGlSurface {
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_PAINT => paint_window(hwnd),
         WM_DESTROY => {

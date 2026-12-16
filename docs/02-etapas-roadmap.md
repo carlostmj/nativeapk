@@ -44,7 +44,7 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 - [x] **Mini Bionic (`bionic_bridge.cpp`):**
   - Alocação de memória (`malloc`/`calloc`/`realloc`/`free`), strings (`memcpy`/`__memcpy_chk`/`strtol`/etc.), stdio (`fopen`/`fread`/`fclose`), `pthread_mutex`/`pthread_once`, `math` (`sin`/`cos`/`sqrt`/`pow`/`ldexp`), `dlopen`/`dlsym`, `__system_property_get` e `__android_log_print`.
 - [x] **Ponte JNI (`JNIEnv`, `JavaVM`):** ligar chamadas C/C++ ↔ runtime em Rust (`JNI_OnLoad`, `FindClass`, `GetFieldID`, `RegisterNatives`, `NewDirectByteBuffer`/`GetDirectBufferAddress`), além de reescrita `%fs:0x28` → `%gs:0x1480` no Windows.
-- [x] **Gráficos (`gles_bridge.cpp` — base inicial WGL/OpenGL ES + EGL):** shims `sysv_abi` de `gl*` / `egl*` e detecção real de contexto OpenGL hardware no Windows via WGL.
+- [x] **Gráficos (`gles_bridge.cpp` — base inicial WGL/OpenGL ES + EGL):** shims `sysv_abi` de `gl*`/`egl*`, `ANativeWindow_*`, contexto hardware WGL e renderização OpenGL 60 FPS no `na-stub --gl`.
 
 **Critério de pronto:** rodar um sample oficial do Android NDK (`native-activity` ou `gles3jni` x86_64) abrindo direto em janela nativa com renderização 3D em hardware.
 
@@ -53,6 +53,7 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 ## Etapa 4 — Tradução ARM64 (`arm64-v8a`) + Packager "APK → EXE" Completo
 **Foco:** compatibilidade com APKs que só distribuem binários ARM64.
 
-- [ ] **CPU Translator ARM64 → x86_64:** integrar **Dynarmic** (ou backend equivalente) no módulo `native/` para executar `.so` de `arm64-v8a` com alta performance.
+- [x] **Decodificador e Mini Executor ARM64 (`arm64_decoder.cpp` — base inicial):** decodificação de instruções AArch64 (`MOVZ/MOVN/MOVK`, `ADD/SUB`, `B/BL/B.cond`, `ADRP`, `LDR/STR/STP/LDP`, `SVC`, `RET`) e executor de blocos básicos em `Arm64CpuState`.
+- [ ] **CPU Translator ARM64 → x86_64:** integrar **Dynarmic** (ou JIT/recompilador completo) no módulo `native/` para executar `.so` de `arm64-v8a` inteiras com alta performance.
 - [ ] **Áudio e Input:** `OpenSLES` / `AAudio` → WASAPI/PulseAudio; mapeamento de mouse/teclado/controle para eventos `AInputEvent` (touch/gamepad).
 - [ ] **Packager Final (`na-cli pack`):** compilar/empacotar APK + código AOT + assets + micro-runtime em um executável standalone por jogo.

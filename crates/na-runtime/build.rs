@@ -4,12 +4,14 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/src/bionic_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/jni_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/gles_bridge.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/arm64_decoder.cpp");
     println!("cargo:rerun-if-changed=../../native/src/elf_loader.cpp");
     println!("cargo:rerun-if-changed=../../native/include/na_native.h");
     println!("cargo:rerun-if-changed=../../native/include/na_elf_types.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_bionic.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_jni.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_gles.hpp");
+    println!("cargo:rerun-if-changed=../../native/include/na_arm64.hpp");
 
     cc::Build::new()
         .cpp(true)
@@ -19,6 +21,7 @@ fn main() {
         .file("../../native/src/bionic_bridge.cpp")
         .file("../../native/src/jni_bridge.cpp")
         .file("../../native/src/gles_bridge.cpp")
+        .file("../../native/src/arm64_decoder.cpp")
         .file("../../native/src/elf_loader.cpp")
         .file("../../native/src/na_native.cpp")
         .compile("na_native");

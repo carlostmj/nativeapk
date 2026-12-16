@@ -161,6 +161,11 @@ NA_SYSV_ABI int shim_cxa_guard_acquire(uint64_t* g) {
 }
 NA_SYSV_ABI void shim_cxa_guard_release(uint64_t*) {}
 
+NA_SYSV_ABI int32_t shim_native_window_width(void*) { return 820; }
+NA_SYSV_ABI int32_t shim_native_window_height(void*) { return 540; }
+NA_SYSV_ABI int32_t shim_native_window_set_geom(void*, int32_t, int32_t, int32_t) { return 0; }
+NA_SYSV_ABI void shim_native_window_release(void*) {}
+
 NA_SYSV_ABI intptr_t shim_fallback_stub() { return 0; }
 
 struct SymbolEntry {
@@ -239,6 +244,11 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("__cxa_finalize", &shim_cxa_finalize, CxxAbi),
     SYM_ENTRY("__cxa_guard_acquire", &shim_cxa_guard_acquire, CxxAbi),
     SYM_ENTRY("__cxa_guard_release", &shim_cxa_guard_release, CxxAbi),
+
+    SYM_ENTRY("ANativeWindow_getWidth", &shim_native_window_width, GraphicsStub),
+    SYM_ENTRY("ANativeWindow_getHeight", &shim_native_window_height, GraphicsStub),
+    SYM_ENTRY("ANativeWindow_setBuffersGeometry", &shim_native_window_set_geom, GraphicsStub),
+    SYM_ENTRY("ANativeWindow_release", &shim_native_window_release, GraphicsStub),
 };
 
 #undef SYM_ENTRY

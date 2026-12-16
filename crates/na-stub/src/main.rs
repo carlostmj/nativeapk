@@ -137,7 +137,7 @@ fn main() {
             );
         }
         StubAction::ShowWindow => {
-            if let Err(err) = platform::present_app(&pres.manifest, &pres.vm_summary) {
+            if let Err(err) = platform::present_app(&pres.manifest, &pres.vm_summary, plan.render_mode) {
                 platform::attach_parent_console();
                 eprintln!("na-stub erro ao abrir janela: {err}");
                 process::exit(1);

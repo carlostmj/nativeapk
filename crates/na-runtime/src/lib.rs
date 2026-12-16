@@ -9,9 +9,11 @@ pub use android::{
     AndroidLogLevel, FrameworkClass, JdkClass, RenderedUiElement,
 };
 pub use ffi::{
-    call_jni_onload, inspect_elf_bytes, load_elf_x86_64_bytes, probe_gpu_opengl, query_native_core,
-    smoke_test_libgdx_buffer, ElfArch, ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport,
-    GraphicsBackend, HostArch, HostOs, JniCallReport, NativeCoreInfo, SubsystemState,
+    call_jni_onload, gl_attach_window, gl_detach_window, gl_render_frame, inspect_arm64_elf_bytes,
+    inspect_elf_bytes, load_elf_x86_64_bytes, probe_gpu_opengl, query_native_core,
+    smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch, ElfInspectReport, ElfLoadReport,
+    ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs, JniCallReport, NativeCoreInfo,
+    SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ mod tests {
         assert_ne!(info.host_os, HostOs::Unknown);
         assert_ne!(info.host_arch, HostArch::Unknown);
         assert_eq!(info.elf_loader_state, SubsystemState::Experimental);
+        assert_eq!(info.graphics_bridge_state, SubsystemState::Experimental);
+        assert_eq!(info.arm64_translator_state, SubsystemState::Experimental);
     }
 
     #[test]

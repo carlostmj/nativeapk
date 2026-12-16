@@ -20,11 +20,15 @@ fn run() -> Result<(), String> {
         }
         CliCommand::Inspect { apk_path } => commands::inspect::execute(&apk_path),
         CliCommand::Dex { apk_path, run_vm } => commands::dex::execute(&apk_path, run_vm),
-        CliCommand::Elf { apk_path, load_x64 } => commands::elf::execute(&apk_path, load_x64),
+        CliCommand::Elf {
+            apk_path,
+            load_x64,
+            analyze_arm64,
+        } => commands::elf::execute(&apk_path, load_x64, analyze_arm64),
         CliCommand::Pack { apk_path, output } => {
             commands::pack::execute(&apk_path, output.as_deref())
         }
-        CliCommand::Run { apk_path } => commands::run::execute(&apk_path),
+        CliCommand::Run { apk_path, gl_mode } => commands::run::execute(&apk_path, gl_mode),
     }
 }
 

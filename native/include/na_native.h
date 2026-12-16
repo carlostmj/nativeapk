@@ -57,6 +57,18 @@ typedef struct NaGpuProbeReport {
     const char* version;
 } NaGpuProbeReport;
 
+typedef struct NaArm64AnalysisReport {
+    NaElfStatus status;
+    uint32_t total_insns;
+    uint32_t known_insns;
+    uint32_t branch_insns;
+    uint32_t call_bl_insns;
+    uint32_t ret_insns;
+    uint32_t adrp_insns;
+    uint32_t load_store_insns;
+    uint32_t svc_insns;
+} NaArm64AnalysisReport;
+
 typedef struct NaNativeInfo {
     uint32_t abi_version;
     NaHostOs host_os;
@@ -120,6 +132,18 @@ uint64_t na_native_smoke_test_libgdx(uint32_t module_id, int32_t size_bytes);
 
 /** Testa criação de contexto OpenGL/GLES hardware no host. */
 NaGpuProbeReport na_native_probe_gpu(void);
+
+/** Anexa contexto OpenGL hardware a uma janela nativa (`HWND` no Windows). */
+uint8_t na_native_gl_attach_window(void* native_hwnd);
+
+/** Renderiza um frame OpenGL hardware na superfície anexada. */
+void na_native_gl_render_frame(int32_t width, int32_t height, float phase_rad);
+
+/** Libera o contexto OpenGL anexado à janela. */
+void na_native_gl_detach_window(void);
+
+/** Decodifica segmentos executáveis de um ELF64 `arm64-v8a` e contabiliza instruções. */
+NaArm64AnalysisReport na_native_inspect_arm64_elf(const uint8_t* data, size_t len);
 
 #ifdef __cplusplus
 }

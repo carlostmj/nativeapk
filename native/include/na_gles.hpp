@@ -24,4 +24,13 @@ GpuProbeResult probe_gpu_context() noexcept;
 /** Resolve símbolos `gl*` e `egl*` compatíveis com ABI System V AMD64 para binários NDK. */
 void* resolve_gles_symbol(const char* name) noexcept;
 
+/** Cria e anexa um contexto WGL/OpenGL a um handle de janela nativo (`HWND`). */
+uint8_t attach_window_surface(void* native_hwnd) noexcept;
+
+/** Renderiza um frame de hardware OpenGL na superfície anexada e faz SwapBuffers. */
+void render_surface_frame(int32_t width, int32_t height, float phase_rad) noexcept;
+
+/** Libera o contexto OpenGL anexado. */
+void detach_window_surface() noexcept;
+
 } // namespace na::gles

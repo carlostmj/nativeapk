@@ -1,5 +1,6 @@
 #include "na_gles.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -267,6 +268,100 @@ void* resolve_gles_symbol(const char* name) noexcept {
         }
     }
     return nullptr;
+}
+
+#if defined(_WIN32)
+struct ActiveWin32Surface {
+    HWND hwnd = nullptr;
+    HDC hdc = nullptr;
+    HGLRC hrc = nullptr;
+};
+ActiveWin32Surface g_surface;
+#endif
+
+uint8_t attach_window_surface(void* native_hwnd) noexcept {
+#if !defined(_WIN32)
+    (void)native_hwnd;
+    return 0;
+#else
+    detach_window_surface();
+    HWND hwnd = static_cast<HWND>(native_hwnd);
+    if (!hwnd) return 0;
+
+    HDC hdc = GetDC(hwnd);
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+
+    const int pf = ChoosePixelFormat(hdc, &pfd);
+    if (pf == 0 || !SetPixelFormat(hdc, pf, &pfd)) {
+        ReleaseDC(hwnd, hdc);
+        return 0;
+    }
+    HGLRC hrc = wglCreateContext(hdc);
+    if (!hrc || !wglMakeCurrent(hdc, hrc)) {
+        if (hrc) wglDeleteContext(hrc);
+        ReleaseDC(hwnd, hdc);
+        return 0;
+    }
+    g_surface = ActiveWin32Surface{hwnd, hdc, hrc};
+    return 1;
+#endif
+}
+
+void render_surface_frame(int32_t width, int32_t height, float phase_rad) noexcept {
+#if !defined(_WIN32)
+    (void)width;
+    (void)height;
+    (void)phase_rad;
+#else
+    if (!g_surface.hrc || !g_surface.hdc) return;
+    wglMakeCurrent(g_surface.hdc, g_surface.hrc);
+    const int32_t w = width > 1 ? width : 1;
+    const int32_t h = height > 1 ? height : 1;
+    glViewport(0, 0, w, h);
+
+    const float r = 0.08f + 0.03f * std::sin(phase_rad);
+    const float g = 0.11f + 0.04f * std::cos(phase_rad * 0.7f);
+    glClearColor(r, g, 0.18f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    const float c = std::cos(phase_rad);
+    const float s = std::sin(phase_rad);
+    const float aspect = static_cast<float>(h) / static_cast<float>(w);
+
+    auto rot_x = [&](float x, float y) { return (x * c - y * s) * aspect; };
+    auto rot_y = [&](float x, float y) { return x * s + y * c; };
+
+    glBegin(GL_TRIANGLES);
+    glColor3f(0.24f, 0.75f, 0.98f);
+    glVertex2f(rot_x(0.0f, 0.55f), rot_y(0.0f, 0.55f));
+    glColor3f(0.55f, 0.36f, 0.96f);
+    glVertex2f(rot_x(-0.48f, -0.35f), rot_y(-0.48f, -0.35f));
+    glColor3f(0.18f, 0.88f, 0.62f);
+    glVertex2f(rot_x(0.48f, -0.35f), rot_y(0.48f, -0.35f));
+    glEnd();
+
+    SwapBuffers(g_surface.hdc);
+#endif
+}
+
+void detach_window_surface() noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(g_surface.hrc);
+    }
+    if (g_surface.hwnd && g_surface.hdc) {
+        ReleaseDC(g_surface.hwnd, g_surface.hdc);
+    }
+    g_surface = ActiveWin32Surface{};
+#endif
 }
 
 } // namespace na::gles

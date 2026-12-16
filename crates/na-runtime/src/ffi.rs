@@ -1,6 +1,6 @@
 //! Ponte FFI tipada entre `na-runtime` (Rust) e `na_native` (C++20).
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::os::raw::c_char;
 
@@ -246,6 +246,19 @@ struct NaGpuProbeReportRaw {
     version: *const c_char,
 }
 
+#[repr(C)]
+struct NaArm64AnalysisReportRaw {
+    status: u32,
+    total_insns: u32,
+    known_insns: u32,
+    branch_insns: u32,
+    call_bl_insns: u32,
+    ret_insns: u32,
+    adrp_insns: u32,
+    load_store_insns: u32,
+    svc_insns: u32,
+}
+
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
@@ -253,6 +266,10 @@ extern "C" {
     fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
     fn na_native_smoke_test_libgdx(module_id: u32, size_bytes: i32) -> u64;
     fn na_native_probe_gpu() -> NaGpuProbeReportRaw;
+    fn na_native_gl_attach_window(native_hwnd: *mut c_void) -> u8;
+    fn na_native_gl_render_frame(width: i32, height: i32, phase_rad: f32);
+    fn na_native_gl_detach_window();
+    fn na_native_inspect_arm64_elf(data: *const u8, len: usize) -> NaArm64AnalysisReportRaw;
 }
 
 /// Metadados estruturados retornados pelo núcleo C++20 via C ABI.
@@ -310,6 +327,19 @@ pub struct GpuProbeReport {
     pub vendor: String,
     pub renderer: String,
     pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arm64AnalysisReport {
+    pub status: ElfStatus,
+    pub total_insns: u32,
+    pub known_insns: u32,
+    pub branch_insns: u32,
+    pub call_bl_insns: u32,
+    pub ret_insns: u32,
+    pub adrp_insns: u32,
+    pub load_store_insns: u32,
+    pub svc_insns: u32,
 }
 
 /// Consulta o núcleo C++20 (`native/`) via FFI.
@@ -385,6 +415,33 @@ pub fn probe_gpu_opengl() -> GpuProbeReport {
             version: cstr_to_string(raw.version),
         }
     }
+}
+
+pub fn inspect_arm64_elf_bytes(bytes: &[u8]) -> Arm64AnalysisReport {
+    let raw = unsafe { na_native_inspect_arm64_elf(bytes.as_ptr(), bytes.len()) };
+    Arm64AnalysisReport {
+        status: ElfStatus::from_raw(raw.status),
+        total_insns: raw.total_insns,
+        known_insns: raw.known_insns,
+        branch_insns: raw.branch_insns,
+        call_bl_insns: raw.call_bl_insns,
+        ret_insns: raw.ret_insns,
+        adrp_insns: raw.adrp_insns,
+        load_store_insns: raw.load_store_insns,
+        svc_insns: raw.svc_insns,
+    }
+}
+
+pub fn gl_attach_window(hwnd: *mut c_void) -> bool {
+    unsafe { na_native_gl_attach_window(hwnd) != 0 }
+}
+
+pub fn gl_render_frame(width: i32, height: i32, phase_rad: f32) {
+    unsafe { na_native_gl_render_frame(width, height, phase_rad) }
+}
+
+pub fn gl_detach_window() {
+    unsafe { na_native_gl_detach_window() }
 }
 
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {

@@ -2,12 +2,15 @@ use std::path::Path;
 
 use na_apk::{read_apk_native_libs, AndroidAbi};
 use na_runtime::{
-    call_jni_onload, inspect_elf_bytes, load_elf_x86_64_bytes, smoke_test_libgdx_buffer, ElfStatus,
+    call_jni_onload, inspect_arm64_elf_bytes, inspect_elf_bytes, load_elf_x86_64_bytes,
+    smoke_test_libgdx_buffer, ElfStatus,
 };
 
-pub fn execute(apk_path: &Path, load_x64: bool) -> Result<(), String> {
-    let filter = if load_x64 {
+pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(), String> {
+    let filter = if load_x64 && !analyze_arm64 {
         Some(AndroidAbi::X86_64)
+    } else if analyze_arm64 && !load_x64 {
+        Some(AndroidAbi::Arm64V8a)
     } else {
         None
     };
@@ -30,6 +33,22 @@ pub fn execute(apk_path: &Path, load_x64: bool) -> Result<(), String> {
             insp.has_jni_onload,
             insp.jni_export_count
         );
+
+        if analyze_arm64 && abi == AndroidAbi::Arm64V8a && insp.status == ElfStatus::Ok {
+            let a64 = inspect_arm64_elf_bytes(&bytes);
+            println!(
+                "      [ARM64 Decode] status={} | insns={} | known={} | branches={} | bl={} | ret={} | adrp={} | ld/st={} | svc={}",
+                a64.status,
+                a64.total_insns,
+                a64.known_insns,
+                a64.branch_insns,
+                a64.call_bl_insns,
+                a64.ret_insns,
+                a64.adrp_insns,
+                a64.load_store_insns,
+                a64.svc_insns
+            );
+        }
 
         if load_x64 && abi == AndroidAbi::X86_64 && insp.status == ElfStatus::Ok {
             let loaded = load_elf_x86_64_bytes(&bytes);

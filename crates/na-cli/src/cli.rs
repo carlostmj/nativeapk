@@ -15,6 +15,7 @@ pub enum CliCommand {
     Elf {
         apk_path: PathBuf,
         load_x64: bool,
+        analyze_arm64: bool,
     },
     Pack {
         apk_path: PathBuf,
@@ -22,6 +23,7 @@ pub enum CliCommand {
     },
     Run {
         apk_path: PathBuf,
+        gl_mode: bool,
     },
 }
 
@@ -42,9 +44,11 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         Some("run") => {
             let apk = args
                 .get(1)
-                .ok_or_else(|| "informe o arquivo .apk: na-cli run <arquivo.apk>".to_string())?;
+                .ok_or_else(|| "informe o arquivo .apk: na-cli run <arquivo.apk> [--gl]".to_string())?;
+            let gl_mode = args[2..].iter().any(|a| a == "--gl");
             Ok(CliCommand::Run {
                 apk_path: PathBuf::from(apk),
+                gl_mode,
             })
         }
         Some("pack") => parse_pack_args(&args[1..]),
@@ -66,11 +70,13 @@ fn parse_dex_args(args: &[String]) -> Result<CliCommand, String> {
 fn parse_elf_args(args: &[String]) -> Result<CliCommand, String> {
     let apk = args
         .first()
-        .ok_or_else(|| "informe o arquivo .apk: na-cli elf <arquivo.apk> [--load]".to_string())?;
+        .ok_or_else(|| "informe o arquivo .apk: na-cli elf <arquivo.apk> [--load] [--arm64]".to_string())?;
     let load_x64 = args[1..].iter().any(|a| a == "--load");
+    let analyze_arm64 = args[1..].iter().any(|a| a == "--arm64");
     Ok(CliCommand::Elf {
         apk_path: PathBuf::from(apk),
         load_x64,
+        analyze_arm64,
     })
 }
 
@@ -108,7 +114,7 @@ pub fn print_usage() {
     println!("  na-cli info                           Status dos subsistemas (Rust + C++20 FFI)");
     println!("  na-cli inspect <arquivo.apk>          Inspeciona manifesto, ABIs, DEX e libs do APK");
     println!("  na-cli dex <arquivo.apk> [--vm]       Analisa classes*.dex e (opcional) roda MainActivity na VM");
-    println!("  na-cli elf <arquivo.apk> [--load]     Inspeciona .so ELF e (opcional) mapeia x86_64 na memória");
-    println!("  na-cli pack <arquivo.apk> [-o <out>]  Converte o APK em executável standalone");
-    println!("  na-cli run <arquivo.apk>              Abre o APK diretamente via stub nativo");
+    println!("  na-cli elf <arquivo.apk> [--load] [--arm64] Inspeciona .so ELF, mapeia x86_64 ou analisa arm64");
+    println!("  na-cli pack <arquivo.apk> [-o <out>]        Converte o APK em executável standalone");
+    println!("  na-cli run <arquivo.apk> [--gl]             Abre o APK diretamente via stub nativo (ou OpenGL)");
 }

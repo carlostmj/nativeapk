@@ -14,10 +14,18 @@ pub enum StubAction {
     CheckOnly,
 }
 
+/// Modo de renderização da janela nativa do stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubRenderMode {
+    CardGdi,
+    OpenGlSurface,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StubLaunchPlan {
     pub source: StubSource,
     pub action: StubAction,
+    pub render_mode: StubRenderMode,
 }
 
 impl StubLaunchPlan {
@@ -28,11 +36,21 @@ impl StubLaunchPlan {
             StubAction::ShowWindow
         };
 
+        let render_mode = if args.iter().any(|a| a == "--gl") {
+            StubRenderMode::OpenGlSurface
+        } else {
+            StubRenderMode::CardGdi
+        };
+
         let source = match args.iter().find(|a| !a.starts_with("--")) {
             Some(apk) => StubSource::DirectApk(PathBuf::from(apk)),
             None => StubSource::EmbeddedTrailer,
         };
 
-        Self { source, action }
+        Self {
+            source,
+            action,
+            render_mode,
+        }
     }
 }

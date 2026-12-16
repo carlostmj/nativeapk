@@ -1,3 +1,4 @@
+#include "na_arm64.hpp"
 #include "na_elf_types.hpp"
 #include "na_native.h"
 
@@ -86,10 +87,20 @@ int main() {
     assert(gpu.vendor != nullptr);
     assert(gpu.renderer != nullptr);
 
+    // Teste do decodificador + executor ARM64:
+    // MOVZ X0, #10 (0xD2800140)
+    // ADD  X0, X0, #32 (0x91008000)
+    // RET  (0xD65F03C0)
+    const uint32_t arm64_prog[] = {0xD2800140u, 0x91008000u, 0xD65F03C0u};
+    na::arm64::Arm64CpuState cpu{};
+    const uint64_t arm64_ret = na::arm64::execute_snippet(arm64_prog, 3, cpu);
+    assert(arm64_ret == 42);
+
     std::cout << "[na_native_selftest] ABI v" << info.abi_version
               << " | OS=" << os_name(info.host_os)
               << " | ARCH=" << arch_name(info.host_arch)
               << " | ELF mapped @ 0x" << std::hex << loaded.mapped_base << std::dec
-              << " | GPU=" << gpu.renderer << " (" << gpu.version << ")\n";
+              << " | GPU=" << gpu.renderer << " (" << gpu.version << ")"
+              << " | ARM64 snippet=42\n";
     return 0;
 }
