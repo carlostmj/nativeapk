@@ -5,11 +5,15 @@
 #include "na_native.h"
 
 #include <cerrno>
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <memory>
+#include <mutex>
 #include <atomic>
 #include <string_view>
 #include <unordered_map>
@@ -209,10 +213,177 @@ NA_SYSV_ABI void* shim_dlsym(void* handle, const char* name) {
 NA_SYSV_ABI int shim_dlclose(void*) { return 0; }
 NA_SYSV_ABI const char* shim_dlerror() { return nullptr; }
 
-NA_SYSV_ABI int shim_pthread_mutex_init(void*, const void*) { return 0; }
-NA_SYSV_ABI int shim_pthread_mutex_lock(void*) { return 0; }
-NA_SYSV_ABI int shim_pthread_mutex_unlock(void*) { return 0; }
+#if defined(_WIN32)
+struct GuestThreadStart {
+    void* (NA_SYSV_ABI *entry)(void*);
+    void* argument;
+};
+
+DWORD WINAPI run_guest_thread(void* opaque) {
+    auto* start = static_cast<GuestThreadStart*>(opaque);
+    auto entry = start->entry;
+    void* argument = start->argument;
+    std::free(start);
+    void* result = entry ? entry(argument) : nullptr;
+    return static_cast<DWORD>(reinterpret_cast<uintptr_t>(result));
+}
+
+NA_SYSV_ABI int shim_pthread_create(void** thread, const void* attr,
+                                    void* (NA_SYSV_ABI *entry)(void*), void* argument) {
+    (void)attr;
+    if (!thread || !entry) return 22;
+    auto* start = static_cast<GuestThreadStart*>(std::malloc(sizeof(GuestThreadStart)));
+    if (!start) return 12;
+    *start = {entry, argument};
+    HANDLE handle = ::CreateThread(nullptr, 0, run_guest_thread, start, 0, nullptr);
+    if (!handle) {
+        std::free(start);
+        return static_cast<int>(::GetLastError());
+    }
+    *thread = handle;
+    return 0;
+}
+
+NA_SYSV_ABI int shim_pthread_join(void* thread, void** result) {
+    HANDLE handle = static_cast<HANDLE>(thread);
+    if (!handle || ::WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0) return 22;
+    DWORD code = 0;
+    const BOOL ok = ::GetExitCodeThread(handle, &code);
+    ::CloseHandle(handle);
+    if (ok && result) *result = reinterpret_cast<void*>(static_cast<uintptr_t>(code));
+    return ok ? 0 : 22;
+}
+
+NA_SYSV_ABI int shim_pthread_detach(void* thread) {
+    return thread && ::CloseHandle(static_cast<HANDLE>(thread)) ? 0 : 22;
+}
+NA_SYSV_ABI int shim_pthread_equal(void* a, void* b) { return a == b; }
+NA_SYSV_ABI void* shim_pthread_self() {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(::GetCurrentThreadId()));
+}
+#else
+NA_SYSV_ABI int shim_pthread_create(void**, const void*, void* (*)(void*), void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_join(void*, void**) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_detach(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_equal(void* a, void* b) { return a == b; }
+NA_SYSV_ABI void* shim_pthread_self() { return nullptr; }
+#endif
+
+NA_SYSV_ABI int shim_pthread_attr_init(void* attr) { if (attr) std::memset(attr, 0, 36); return attr ? 0 : 22; }
+NA_SYSV_ABI int shim_pthread_attr_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_attr_setdetachstate(void*, int) { return 0; }
+NA_SYSV_ABI int shim_pthread_attr_getdetachstate(const void*, int* state) { if (state) *state = 0; return state ? 0 : 22; }
+NA_SYSV_ABI int shim_pthread_attr_setstacksize(void*, size_t) { return 0; }
+NA_SYSV_ABI int shim_pthread_attr_setschedparam(void*, const void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_getattr_np(void*, void*) { return 0; }
+
+#if defined(_WIN32)
+struct GuestMutex {
+    CRITICAL_SECTION lock{};
+    GuestMutex() { ::InitializeCriticalSection(&lock); }
+    ~GuestMutex() { ::DeleteCriticalSection(&lock); }
+};
+struct GuestCondition { CONDITION_VARIABLE condition = CONDITION_VARIABLE_INIT; };
+
+template <typename T>
+T* guest_sync_object(void* storage) {
+    if (!storage) return nullptr;
+    static std::mutex map_mutex;
+    static std::unordered_map<void*, std::unique_ptr<T>> objects;
+    std::lock_guard lock(map_mutex);
+    auto it = objects.find(storage);
+    if (it != objects.end()) return it->second.get();
+    try {
+        auto [inserted, _] = objects.emplace(storage, std::make_unique<T>());
+        return inserted->second.get();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+NA_SYSV_ABI int shim_pthread_mutex_init(void* mutex, const void*) {
+    return guest_sync_object<GuestMutex>(mutex) ? 0 : 12;
+}
+NA_SYSV_ABI int shim_pthread_mutex_lock(void* mutex) {
+    auto* value = guest_sync_object<GuestMutex>(mutex);
+    if (!value) return 22;
+    ::EnterCriticalSection(&value->lock);
+    return 0;
+}
+NA_SYSV_ABI int shim_pthread_mutex_trylock(void* mutex) {
+    auto* value = guest_sync_object<GuestMutex>(mutex);
+    if (!value) return 22;
+    return ::TryEnterCriticalSection(&value->lock) ? 0 : 16;
+}
+NA_SYSV_ABI int shim_pthread_mutex_unlock(void* mutex) {
+    auto* value = guest_sync_object<GuestMutex>(mutex);
+    if (!value) return 22;
+    ::LeaveCriticalSection(&value->lock);
+    return 0;
+}
 NA_SYSV_ABI int shim_pthread_mutex_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_cond_init(void* cond, const void*) {
+    return guest_sync_object<GuestCondition>(cond) ? 0 : 12;
+}
+NA_SYSV_ABI int shim_pthread_cond_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_cond_signal(void* cond) {
+    auto* value = guest_sync_object<GuestCondition>(cond);
+    if (!value) return 22;
+    ::WakeConditionVariable(&value->condition);
+    return 0;
+}
+NA_SYSV_ABI int shim_pthread_cond_broadcast(void* cond) {
+    auto* value = guest_sync_object<GuestCondition>(cond);
+    if (!value) return 22;
+    ::WakeAllConditionVariable(&value->condition);
+    return 0;
+}
+NA_SYSV_ABI int shim_pthread_cond_wait(void* cond, void* mutex) {
+    auto* c = guest_sync_object<GuestCondition>(cond);
+    auto* m = guest_sync_object<GuestMutex>(mutex);
+    if (!c || !m) return 22;
+    return ::SleepConditionVariableCS(&c->condition, &m->lock, INFINITE) ? 0 : 22;
+}
+NA_SYSV_ABI int shim_pthread_cond_timedwait(void* cond, void* mutex, const int32_t* deadline) {
+    auto* c = guest_sync_object<GuestCondition>(cond);
+    auto* m = guest_sync_object<GuestMutex>(mutex);
+    if (!c || !m) return 22;
+    DWORD timeout = INFINITE;
+    if (deadline) {
+        const int64_t now = [] { FILETIME ft{}; ::GetSystemTimeAsFileTime(&ft); ULARGE_INTEGER u{}; u.LowPart=ft.dwLowDateTime; u.HighPart=ft.dwHighDateTime; return static_cast<int64_t>(u.QuadPart / 10000000ULL) - 11644473600LL; }();
+        const int64_t seconds = static_cast<int64_t>(deadline[0]) - now;
+        const int64_t millis = seconds * 1000 + deadline[1] / 1000000;
+        timeout = millis <= 0 ? 0 : static_cast<DWORD>(std::min<int64_t>(millis, MAXDWORD - 1));
+    }
+    if (::SleepConditionVariableCS(&c->condition, &m->lock, timeout)) return 0;
+    return ::GetLastError() == ERROR_TIMEOUT ? 110 : 22;
+}
+NA_SYSV_ABI int shim_pthread_mutexattr_init(void* attr) { return attr ? 0 : 22; }
+NA_SYSV_ABI int shim_pthread_mutexattr_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_mutexattr_settype(void*, int) { return 0; }
+NA_SYSV_ABI int shim_pthread_exit(void* result) { ::ExitThread(static_cast<DWORD>(reinterpret_cast<uintptr_t>(result))); return 0; }
+NA_SYSV_ABI int shim_pthread_attr_getstack(const void*, void** address, size_t* size) { if (address) *address = nullptr; if (size) *size = 0; return 0; }
+NA_SYSV_ABI int shim_pthread_kill(void*, int) { return 0; }
+#else
+NA_SYSV_ABI int shim_pthread_mutex_init(void*, const void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_mutex_lock(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_mutex_unlock(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_mutex_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_mutex_trylock(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_cond_init(void*, const void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_cond_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_cond_signal(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_cond_broadcast(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_cond_wait(void*, void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_cond_timedwait(void*, void*, const int32_t*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_mutexattr_init(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_mutexattr_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_mutexattr_settype(void*, int) { return 0; }
+NA_SYSV_ABI int shim_pthread_exit(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_attr_getstack(const void*, void**, size_t*) { return ENOSYS; }
+NA_SYSV_ABI int shim_pthread_kill(void*, int) { return ENOSYS; }
+#endif
+
 NA_SYSV_ABI int shim_pthread_key_create(uint32_t* key, void (*)(void*)) {
     if (!key) return 22;
     *key = g_next_pthread_key.fetch_add(1, std::memory_order_relaxed);
@@ -352,6 +523,32 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("dlclose", &shim_dlclose, DynamicLinker),
     SYM_ENTRY("dlerror", &shim_dlerror, DynamicLinker),
 
+    SYM_ENTRY("pthread_create", &shim_pthread_create, Threading),
+    SYM_ENTRY("pthread_join", &shim_pthread_join, Threading),
+    SYM_ENTRY("pthread_detach", &shim_pthread_detach, Threading),
+    SYM_ENTRY("pthread_equal", &shim_pthread_equal, Threading),
+    SYM_ENTRY("pthread_self", &shim_pthread_self, Threading),
+    SYM_ENTRY("pthread_attr_init", &shim_pthread_attr_init, Threading),
+    SYM_ENTRY("pthread_attr_destroy", &shim_pthread_attr_destroy, Threading),
+    SYM_ENTRY("pthread_attr_setdetachstate", &shim_pthread_attr_setdetachstate, Threading),
+    SYM_ENTRY("pthread_attr_getdetachstate", &shim_pthread_attr_getdetachstate, Threading),
+    SYM_ENTRY("pthread_attr_setstacksize", &shim_pthread_attr_setstacksize, Threading),
+    SYM_ENTRY("pthread_attr_setschedparam", &shim_pthread_attr_setschedparam, Threading),
+    SYM_ENTRY("pthread_getattr_np", &shim_pthread_getattr_np, Threading),
+    SYM_ENTRY("pthread_attr_getstack", &shim_pthread_attr_getstack, Threading),
+    SYM_ENTRY("pthread_mutexattr_init", &shim_pthread_mutexattr_init, Threading),
+    SYM_ENTRY("pthread_mutexattr_destroy", &shim_pthread_mutexattr_destroy, Threading),
+    SYM_ENTRY("pthread_mutexattr_settype", &shim_pthread_mutexattr_settype, Threading),
+    SYM_ENTRY("pthread_mutex_trylock", &shim_pthread_mutex_trylock, Threading),
+    SYM_ENTRY("pthread_cond_init", &shim_pthread_cond_init, Threading),
+    SYM_ENTRY("pthread_cond_destroy", &shim_pthread_cond_destroy, Threading),
+    SYM_ENTRY("pthread_cond_signal", &shim_pthread_cond_signal, Threading),
+    SYM_ENTRY("pthread_cond_broadcast", &shim_pthread_cond_broadcast, Threading),
+    SYM_ENTRY("pthread_cond_wait", &shim_pthread_cond_wait, Threading),
+    SYM_ENTRY("pthread_cond_timedwait", &shim_pthread_cond_timedwait, Threading),
+    SYM_ENTRY("pthread_cond_timedwait_relative_np", &shim_pthread_cond_timedwait, Threading),
+    SYM_ENTRY("pthread_exit", &shim_pthread_exit, Threading),
+    SYM_ENTRY("pthread_kill", &shim_pthread_kill, Threading),
     SYM_ENTRY("pthread_mutex_init", &shim_pthread_mutex_init, Threading),
     SYM_ENTRY("pthread_mutex_lock", &shim_pthread_mutex_lock, Threading),
     SYM_ENTRY("pthread_mutex_unlock", &shim_pthread_mutex_unlock, Threading),

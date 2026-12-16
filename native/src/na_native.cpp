@@ -85,6 +85,14 @@ extern "C" void na_native_gl_end_frame(void) {
     na::gles::end_surface_frame();
 }
 
+extern "C" void na_native_gl_release_context(void) {
+    na::gles::release_surface_context();
+}
+
+extern "C" uint8_t na_native_gl_make_context_current(void) {
+    return na::gles::make_surface_context_current();
+}
+
 extern "C" void na_native_gl_clear_color(float r, float g, float b, float a) {
     na::gles::host_gl_clear_color(r, g, b, a);
 }

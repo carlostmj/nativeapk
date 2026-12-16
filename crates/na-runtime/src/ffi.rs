@@ -313,6 +313,8 @@ extern "C" {
     ) -> NaNativeActivityReportRaw;
     fn na_native_gl_begin_frame(width: i32, height: i32);
     fn na_native_gl_end_frame();
+    fn na_native_gl_release_context();
+    fn na_native_gl_make_context_current() -> u8;
     fn na_native_gl_clear_color(r: f32, g: f32, b: f32, a: f32);
     fn na_native_gl_clear(mask: u32);
     fn na_native_gl_viewport(x: i32, y: i32, w: i32, h: i32);
@@ -689,6 +691,14 @@ pub fn gl_begin_frame(width: i32, height: i32) {
 
 pub fn gl_end_frame() {
     unsafe { na_native_gl_end_frame() }
+}
+
+pub fn gl_release_context() {
+    unsafe { na_native_gl_release_context() }
+}
+
+pub fn gl_make_context_current() -> bool {
+    unsafe { na_native_gl_make_context_current() != 0 }
 }
 
 pub fn gl_clear_color(r: f32, g: f32, b: f32, a: f32) {

@@ -44,6 +44,7 @@ struct JniRuntimeState {
     std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<uintptr_t, std::string> strings;
     std::unordered_map<uintptr_t, std::string> method_names;
+    std::unordered_map<uintptr_t, std::string> method_signatures;
     std::unordered_map<uintptr_t, size_t> iterator_positions;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
     std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
@@ -123,12 +124,13 @@ void* impl_find_class(const char* name) noexcept {
     }
 }
 
-void* impl_get_method_id(const char* name) noexcept {
+void* impl_get_method_id(const char* name, const char* signature) noexcept {
     try {
         auto& st = state();
         std::lock_guard lock(st.mu);
         const uintptr_t h = st.next_handle++;
         st.method_names[h] = name ? name : "";
+        st.method_signatures[h] = signature ? signature : "";
         ++st.counters.methods_resolved;
         return reinterpret_cast<void*>(h);
     } catch (...) {
@@ -142,6 +144,15 @@ std::string impl_method_name(void* method_id) noexcept {
         std::lock_guard lock(st.mu);
         auto it = st.method_names.find(reinterpret_cast<uintptr_t>(method_id));
         return it == st.method_names.end() ? std::string{} : it->second;
+    } catch (...) { return {}; }
+}
+
+std::string impl_method_signature(void* method_id) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.method_signatures.find(reinterpret_cast<uintptr_t>(method_id));
+        return it == st.method_signatures.end() ? std::string{} : it->second;
     } catch (...) { return {}; }
 }
 
@@ -395,8 +406,8 @@ NA_SYSV_ABI void* jni_exception_occurred(void*) noexcept { return nullptr; }
 NA_SYSV_ABI void jni_exception_describe(void*) noexcept {}
 NA_SYSV_ABI void jni_exception_clear(void*) noexcept {}
 
-NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char* name, const char*) noexcept {
-    return impl_get_method_id(name);
+NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char* name, const char* signature) noexcept {
+    return impl_get_method_id(name, signature);
 }
 NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char*, const char*) noexcept {
     return impl_get_field_id();
@@ -439,7 +450,9 @@ NA_SYSV_ABI void jni_void_method(void*, void*, void*, ...) noexcept {}
 NA_SYSV_ABI uint8_t jni_boolean_method(void*, void* object, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
     if (std::getenv("NA_TRACE_JNI_METHODS"))
-        std::fprintf(stderr, "[na-jni-method] boolean %s\n", name.c_str());
+        std::fprintf(stderr, "[na-jni-method] boolean %s %s receiver=%p method=%p callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), object, method,
+            __builtin_return_address(0));
     if (name == "isFinishing" || name == "isDestroyed" || name == "isChangingConfigurations"
         || name == "isInMultiWindowMode" || name == "isInPictureInPictureMode"
         || name == "initializeGoogleAr" || name == "containsKey" || name == "getBoolean"
@@ -451,7 +464,8 @@ NA_SYSV_ABI uint8_t jni_boolean_method(void*, void* object, void* method, ...) n
 NA_SYSV_ABI int32_t jni_int_method(void*, void*, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
     if (std::getenv("NA_TRACE_JNI_METHODS"))
-        std::fprintf(stderr, "[na-jni-method] int %s\n", name.c_str());
+        std::fprintf(stderr, "[na-jni-method] int %s %s callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), __builtin_return_address(0));
     if (name == "getWidth" || name == "getHeight") return 820;
     return 0;
 }

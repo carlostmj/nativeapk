@@ -30,6 +30,7 @@ pub enum ContextClass {
     Handler,
     Message,
     Looper,
+    MessageQueue,
     InstallSourceInfo,
     EglContext,
     Egl10,
@@ -79,6 +80,7 @@ impl ContextClass {
             "Landroid/os/Handler;" => Self::Handler,
             "Landroid/os/Message;" => Self::Message,
             "Landroid/os/Looper;" => Self::Looper,
+            "Landroid/os/MessageQueue;" => Self::MessageQueue,
             "Landroid/content/pm/InstallSourceInfo;" => Self::InstallSourceInfo,
             "Ljavax/microedition/khronos/egl/EGLContext;" => Self::EglContext,
             "Ljavax/microedition/khronos/egl/EGL10;" => Self::Egl10,
@@ -107,7 +109,7 @@ impl Default for AppContextMeta {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextState {
     pub meta: AppContextMeta,
     pub gl_surface_requested: bool,
@@ -117,11 +119,30 @@ pub struct ContextState {
     pub gl_call_names: Vec<String>,
     pub started_intents: Vec<String>,
     next_message_id: u32,
-    message_callbacks: BTreeMap<u32, DalvikValue>,
+    message_callbacks: BTreeMap<u32, AndroidQueuedMessage>,
+    handler_callbacks: BTreeMap<u32, DalvikValue>,
+    pub idle_handlers: Vec<DalvikValue>,
+    pub pending_messages: Vec<AndroidQueuedMessage>,
     pub pending_runnables: Vec<DalvikValue>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AndroidQueuedMessage {
+    pub message: DalvikValue,
+    pub handler: Option<DalvikValue>,
+    pub what: i32,
+    pub obj: DalvikValue,
+    pub runnable: Option<DalvikValue>,
+}
+
 impl ContextState {
+    pub fn handler_callback(&self, handler: &DalvikValue) -> Option<DalvikValue> {
+        match handler {
+            DalvikValue::Object { id, .. } => self.handler_callbacks.get(id).cloned(),
+            _ => None,
+        }
+    }
+
     pub fn handle_invoke(
         &mut self,
         class_desc: &str,
@@ -230,9 +251,29 @@ impl ContextState {
                 _ => obj("Landroid/content/SharedPreferences$Editor;", 2007),
             },
             ContextClass::Handler => match method_name {
-                "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+                "<init>" => {
+                    if let (Some(DalvikValue::Object { id, .. }), Some(callback)) =
+                        (args.first(), args.get(1))
+                    {
+                        self.handler_callbacks.insert(*id, callback.clone());
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Void)
+                }
                 "obtainMessage" => {
                     let id = self.alloc_message_id();
+                    let message = DalvikValue::Object {
+                        id,
+                        class_name: "Landroid/os/Message;".into(),
+                    };
+                    if let Some(handler) = args.first() {
+                        self.message_callbacks.insert(id, AndroidQueuedMessage {
+                            message: message.clone(),
+                            handler: Some(handler.clone()),
+                            what: args.get(1).map(DalvikValue::as_int).unwrap_or(0),
+                            obj: args.get(2).cloned().unwrap_or(DalvikValue::Null),
+                            runnable: None,
+                        });
+                    }
                     HostCallOutcome::Handled(DalvikValue::Object {
                         id,
                         class_name: "Landroid/os/Message;".into(),
@@ -243,20 +284,46 @@ impl ContextState {
             ContextClass::Message => match method_name {
                 "obtain" => {
                     let id = self.alloc_message_id();
-                    if let Some(callback) = args.iter().find(|value| matches!(value,
-                        DalvikValue::Object { class_name, .. } if class_name.contains("Runnable") || class_name.contains("UnityPlayer$18")
-                    )) {
-                        self.message_callbacks.insert(id, callback.clone());
-                    }
-                    HostCallOutcome::Handled(DalvikValue::Object {
+                    let handler = args.iter().find(|value| matches!(value,
+                        DalvikValue::Object { class_name, .. } if class_name == "Landroid/os/Handler;"
+                    )).cloned();
+                    let runnable = args.iter().find(|value| matches!(value,
+                        DalvikValue::Object { class_name, .. }
+                            if class_name.contains("Runnable") || class_name.contains("UnityPlayer$18")
+                    )).cloned();
+                    let what = args.iter().find_map(|value| match value {
+                        DalvikValue::Int(value) => Some(*value),
+                        _ => None,
+                    }).unwrap_or(0);
+                    let object = args.iter().rev().find(|value| matches!(value,
+                        DalvikValue::Object { class_name, .. }
+                            if class_name != "Landroid/os/Handler;"
+                                && !class_name.contains("Runnable")
+                                && !class_name.contains("UnityPlayer$18")
+                                && class_name != "Landroid/os/Message;"
+                    )).cloned().unwrap_or(DalvikValue::Null);
+                    let message = DalvikValue::Object {
                         id,
                         class_name: "Landroid/os/Message;".into(),
-                    })
+                    };
+                    self.message_callbacks.insert(id, AndroidQueuedMessage {
+                        message: message.clone(),
+                        handler,
+                        what,
+                        obj: object,
+                        runnable,
+                    });
+                    HostCallOutcome::Handled(message)
                 }
                 "sendToTarget" => {
                     if let Some(DalvikValue::Object { id, .. }) = args.first() {
-                        if let Some(callback) = self.message_callbacks.remove(id) {
-                            self.pending_runnables.push(callback);
+                        if let Some(message) = self.message_callbacks.remove(id) {
+                            if message.handler.is_none() {
+                                if let Some(runnable) = message.runnable.clone() {
+                                    self.pending_runnables.push(runnable);
+                                }
+                            }
+                            self.pending_messages.push(message);
                         }
                     }
                     HostCallOutcome::Handled(DalvikValue::Void)
@@ -266,6 +333,24 @@ impl ContextState {
             },
             ContextClass::Looper => match method_name {
                 "getMainLooper" | "myLooper" => obj("Landroid/os/Looper;", 2008),
+                "myQueue" => obj("Landroid/os/MessageQueue;", 2009),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
+            ContextClass::MessageQueue => match method_name {
+                "addIdleHandler" => {
+                    if let Some(handler) = args.get(1) {
+                        if !self.idle_handlers.contains(handler) {
+                            self.idle_handlers.push(handler.clone());
+                        }
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Int(1))
+                }
+                "removeIdleHandler" => {
+                    if let Some(handler) = args.get(1) {
+                        self.idle_handlers.retain(|known| known != handler);
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Int(1))
+                }
                 _ => HostCallOutcome::Handled(DalvikValue::Void),
             },
             ContextClass::InstallSourceInfo => HostCallOutcome::Handled(DalvikValue::String(

@@ -87,6 +87,7 @@ pub struct VmExecutionTrace {
     pub recent_calls: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct DalvikVm {
     next_object_id: u32,
     instance_fields: BTreeMap<(u32, String), DalvikValue>,
@@ -97,6 +98,7 @@ pub struct DalvikVm {
     instance_of_cache: BTreeMap<(String, String), bool>,
     class_superclasses: BTreeMap<String, Option<String>>,
     dex_pool_key: Vec<usize>,
+    started_threads: BTreeSet<u32>,
     pub max_steps: usize,
 }
 
@@ -112,12 +114,26 @@ impl Default for DalvikVm {
             instance_of_cache: BTreeMap::new(),
             class_superclasses: BTreeMap::new(),
             dex_pool_key: Vec::new(),
+            started_threads: BTreeSet::new(),
             max_steps: 50_000,
         }
     }
 }
 
 impl DalvikVm {
+    pub fn set_instance_field(
+        &mut self,
+        object: &DalvikValue,
+        class_desc: &str,
+        field_name: &str,
+        value: DalvikValue,
+    ) {
+        if let DalvikValue::Object { id, .. } = object {
+            self.instance_fields
+                .insert((*id, format!("{class_desc}->{field_name}")), value);
+        }
+    }
+
     pub fn set_static_field(&mut self, class_desc: &str, field_name: &str, val: DalvikValue) {
         self.static_fields
             .insert(format!("{class_desc}->{field_name}"), val);
@@ -752,6 +768,39 @@ impl DalvikVm {
         }
         if ext_super.is_none() {
             ext_super = sup_decl;
+        }
+
+        // Run Java Thread subclasses on the Dalvik event thread until the
+        // Android Looper bridge takes over their queued callbacks.
+        if method_meta.name == "start"
+            && (method_meta.class_type == "Ljava/lang/Thread;"
+                || ext_super.as_deref() == Some("Ljava/lang/Thread;"))
+        {
+            if let Some(DalvikValue::Object { id, class_name }) = call_args.first() {
+                if self.started_threads.insert(*id) {
+                    let (run_method, _) = resolve_method_in_pool(
+                        dex_pool,
+                        cur_dex,
+                        class_name,
+                        "run",
+                        None,
+                    );
+                    if let Some((run_dex, run_method)) = run_method {
+                        if run_method.code.is_some() {
+                            return self.execute_method_depth(
+                                dex_pool,
+                                run_dex,
+                                &run_method,
+                                call_args,
+                                bridge,
+                                trace,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(DalvikValue::Void);
         }
 
         // 2. Reflexão básica Java (`Class.forName` / `Class.newInstance` / `Class.getConstructor` / `Constructor.newInstance`).

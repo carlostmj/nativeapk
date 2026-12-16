@@ -4,11 +4,18 @@ use std::ffi::c_void;
 use std::io::Cursor;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use na_packager::StubManifest;
 use na_runtime::{
-    gl_attach_window, gl_begin_frame, gl_detach_window, gl_end_frame, gl_render_frame,
-    push_key_event, push_motion_event, DalvikSession, KeyAction, MotionAction,
+    gl_attach_window, gl_begin_frame, gl_detach_window, gl_end_frame, gl_make_context_current,
+    gl_release_context, gl_render_frame, push_key_event, push_motion_event, DalvikSession,
+    KeyAction, MotionAction,
 };
 
 use crate::mode::StubRenderMode;
@@ -457,6 +464,7 @@ pub fn show_app_window(
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
             let mut app_drives_gl = false;
+            let mut unity_worker: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
             if let Some(ref mut sess) = session {
                 if sess.has_android_surface_callbacks() {
                     let surface_result = sess.step_android_surface_created(
@@ -475,16 +483,45 @@ pub fn show_app_window(
                         eprintln!("[na-lifecycle] Unity nativeResume: {error}");
                     }
                 }
-                match sess.step_unity_native_render() {
-                    Ok(true) => app_drives_gl = true,
-                    Ok(false) => {}
-                    Err(error) if std::env::var_os("NA_TRACE_NATIVE").is_some() => {
-                        eprintln!("[na-render] Unity nativeRender: {error}");
-                    }
-                    Err(_) => {}
-                }
                 gl_end_frame();
-                if sess.has_gl_renderer() {
+
+                if sess.has_unity_native_renderer() {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let worker_stop = Arc::clone(&stop);
+                    let mut render_session = sess.clone();
+                    gl_release_context();
+                    match thread::Builder::new()
+                        .name("NativeAPK-UnityRender".into())
+                        .spawn(move || {
+                            if !gl_make_context_current() {
+                                eprintln!("[na-render] não foi possível transferir o contexto WGL para UnityRender");
+                                return;
+                            }
+                            while !worker_stop.load(Ordering::Acquire) {
+                                let _ = render_session.step_android_message_queue();
+                                match render_session.step_unity_native_render() {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(error) => {
+                                        eprintln!("[na-render] Unity nativeRender: {error}");
+                                        break;
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(16));
+                            }
+                            gl_release_context();
+                        })
+                    {
+                        Ok(worker) => {
+                            unity_worker = Some((stop, worker));
+                            app_drives_gl = true;
+                        }
+                        Err(error) => {
+                            eprintln!("[na-render] falha ao iniciar UnityRender: {error}");
+                            let _ = gl_make_context_current();
+                        }
+                    }
+                } else if sess.has_gl_renderer() {
                     gl_begin_frame(client.right - client.left, client.bottom - client.top);
                     let _ = sess.step_gl_surface_created(
                         client.right - client.left,
@@ -506,16 +543,12 @@ pub fn show_app_window(
                 GetClientRect(hwnd, &mut client);
                 let w = client.right - client.left;
                 let h = client.bottom - client.top;
-                if app_drives_gl {
+                if unity_worker.is_some() {
+                    // Unity's render worker owns the WGL context.
+                } else if app_drives_gl {
                     if let Some(ref mut sess) = session {
                         gl_begin_frame(w, h);
-                        let frame = if sess.has_gl_renderer() {
-                            sess.step_gl_draw_frame().map(|_| ())
-                        } else {
-                            sess.step_unity_native_render().and_then(|handled| {
-                                if handled { Ok(()) } else { Err("Unity nativeRender não encontrado".into()) }
-                            })
-                        };
+                        let frame = sess.step_gl_draw_frame().map(|_| ());
                         if frame.is_err() {
                             app_drives_gl = false;
                             gl_render_frame(w, h, phase);
@@ -529,7 +562,16 @@ pub fn show_app_window(
                 phase += 0.035;
                 Sleep(16);
             }
-            gl_detach_window();
+            if let Some((stop, worker)) = unity_worker {
+                stop.store(true, Ordering::Release);
+                if worker.is_finished() {
+                    let _ = worker.join();
+                    let _ = gl_make_context_current();
+                    gl_detach_window();
+                }
+            } else {
+                gl_detach_window();
+            }
         } else {
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);

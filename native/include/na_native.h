@@ -216,6 +216,8 @@ NaNativeActivityReport na_native_run_native_activity(uint32_t module_id, uint8_t
 /** Comandos diretos OpenGL no contexto anexado pelo host (ponte Java/Dalvik GLES20/GL10). */
 void na_native_gl_begin_frame(int32_t width, int32_t height);
 void na_native_gl_end_frame(void);
+void na_native_gl_release_context(void);
+uint8_t na_native_gl_make_context_current(void);
 void na_native_gl_clear_color(float r, float g, float b, float a);
 void na_native_gl_clear(uint32_t mask);
 void na_native_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h);

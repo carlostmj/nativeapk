@@ -39,6 +39,12 @@ void begin_surface_frame(int32_t width, int32_t height) noexcept;
 /** Apresenta o frame renderizado no contexto OpenGL anexado (`SwapBuffers`). */
 void end_surface_frame() noexcept;
 
+/** Solta o contexto WGL da thread atual antes da entrega ao render worker. */
+void release_surface_context() noexcept;
+
+/** Torna o contexto WGL anexado atual na thread que executa o render worker. */
+uint8_t make_surface_context_current() noexcept;
+
 void host_gl_clear_color(float r, float g, float b, float a) noexcept;
 void host_gl_clear(uint32_t mask) noexcept;
 void host_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept;

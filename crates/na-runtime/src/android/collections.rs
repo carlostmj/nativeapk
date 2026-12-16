@@ -115,7 +115,7 @@ impl JdkClass {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JdkStore {
     maps: BTreeMap<u32, BTreeMap<String, DalvikValue>>,
     sets: BTreeMap<u32, BTreeSet<String>>,
@@ -1525,7 +1525,7 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
             id: 9002,
             class_name: "[Ljava/lang/StackTraceElement;".into(),
         }),
-        "start" | "<init>" | "setDefaultUncaughtExceptionHandler" => {
+        "start" | "<init>" | "setName" | "setDefaultUncaughtExceptionHandler" => {
             HostCallOutcome::Handled(DalvikValue::Void)
         }
         "getDefaultUncaughtExceptionHandler" => HostCallOutcome::Handled(DalvikValue::Null),

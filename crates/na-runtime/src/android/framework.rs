@@ -95,7 +95,7 @@ pub struct AndroidLogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameworkState {
     pub logs: Vec<AndroidLogEntry>,
     pub ui_elements: Vec<RenderedUiElement>,

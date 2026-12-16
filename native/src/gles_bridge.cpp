@@ -629,6 +629,21 @@ void end_surface_frame() noexcept {
 #endif
 }
 
+void release_surface_context() noexcept {
+#if defined(_WIN32)
+    wglMakeCurrent(nullptr, nullptr);
+#endif
+}
+
+uint8_t make_surface_context_current() noexcept {
+#if defined(_WIN32)
+    return static_cast<uint8_t>(g_surface.hdc && g_surface.hrc
+        && wglMakeCurrent(g_surface.hdc, g_surface.hrc));
+#else
+    return 0;
+#endif
+}
+
 void host_gl_clear_color(float r, float g, float b, float a) noexcept {
 #if defined(_WIN32)
     if (g_surface.hrc) {

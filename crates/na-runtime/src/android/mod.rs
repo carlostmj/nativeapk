@@ -14,7 +14,7 @@ pub use framework::{
     AndroidLogEntry, AndroidLogLevel, FrameworkClass, FrameworkState, RenderedUiElement,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AndroidFrameworkBridge {
     pub framework: FrameworkState,
     pub jdk: JdkStore,
@@ -236,6 +236,7 @@ pub struct ActivityLaunchReport {
 }
 
 /// Sessão ativa da Mini VM Dalvik mantendo estado entre `onCreate` e callbacks gráficos `GLSurfaceView`.
+#[derive(Clone)]
 pub struct DalvikSession {
     dexes: Vec<DexFile>,
     vm: DalvikVm,
@@ -281,6 +282,11 @@ impl DalvikSession {
         !self.bridge.context.surface_callbacks.is_empty()
     }
 
+    pub fn has_unity_native_renderer(&self) -> bool {
+        self.has_android_surface_callbacks()
+            && self.bridge.framework.loaded_libraries.iter().any(|name| name == "libunity.so")
+    }
+
     /// Deliver Activity lifecycle callbacks once the native host window exists.
     pub fn step_activity_lifecycle(&mut self) -> Result<usize, String> {
         let before = self.trace.instructions_executed;
@@ -308,8 +314,98 @@ impl DalvikSession {
             } else {
                 self.resumed = true;
             }
+            self.step_android_message_queue()?;
         }
         Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    /// Pumps queued Handler messages, Runnable callbacks, and one MessageQueue idle turn.
+    pub fn step_android_message_queue(&mut self) -> Result<usize, String> {
+        let before = self.trace.instructions_executed;
+        self.drain_android_callbacks()?;
+
+        let idle_handlers = self.bridge.context.idle_handlers.clone();
+        for handler in idle_handlers {
+            let result = self.execute_android_callback(&handler, "queueIdle", &[])?;
+            if result.as_int() == 0 {
+                self.bridge.context.idle_handlers.retain(|known| known != &handler);
+            }
+        }
+
+        self.drain_android_callbacks()?;
+        Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    fn drain_android_callbacks(&mut self) -> Result<(), String> {
+        for _ in 0..128 {
+            if let Some(runnable) = self.bridge.context.pending_runnables.pop() {
+                self.execute_android_callback(&runnable, "run", &[])?;
+                continue;
+            }
+            let Some(message) = self.bridge.context.pending_messages.first().cloned() else {
+                break;
+            };
+            self.bridge.context.pending_messages.remove(0);
+            self.vm.set_instance_field(
+                &message.message,
+                "Landroid/os/Message;",
+                "what",
+                DalvikValue::Int(message.what),
+            );
+            self.vm.set_instance_field(
+                &message.message,
+                "Landroid/os/Message;",
+                "obj",
+                message.obj.clone(),
+            );
+            if let Some(runnable) = message.runnable {
+                self.execute_android_callback(&runnable, "run", &[])?;
+            } else if let Some(handler) = message.handler {
+                if let Some(callback) = self.bridge.context.handler_callback(&handler) {
+                    self.execute_android_callback(
+                        &callback,
+                        "handleMessage",
+                        std::slice::from_ref(&message.message),
+                    )?;
+                } else {
+                    self.execute_android_callback(
+                        &handler,
+                        "handleMessage",
+                        std::slice::from_ref(&message.message),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_android_callback(
+        &mut self,
+        receiver: &DalvikValue,
+        method_name: &str,
+        extra_args: &[DalvikValue],
+    ) -> Result<DalvikValue, String> {
+        let DalvikValue::Object { class_name, .. } = receiver else {
+            return Ok(DalvikValue::Void);
+        };
+        let Some((didx, method)) =
+            find_method_across_dexes(&self.dexes, class_name, method_name)
+        else {
+            return Ok(DalvikValue::Void);
+        };
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push(receiver.clone());
+        args.extend_from_slice(extra_args);
+        self.vm
+            .execute_method_multi(
+                &self.dexes,
+                didx,
+                &method,
+                &args,
+                &mut self.bridge,
+                &mut self.trace,
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// Deliver the Android `SurfaceHolder.Callback` events after the host window exists.
@@ -363,20 +459,7 @@ impl DalvikSession {
         // Android's Message.obtain(handler, runnable) posts callbacks to the
         // main looper. Run those callbacks synchronously after surface delivery
         // so Unity can continue initializing without a host Android thread.
-        let pending = std::mem::take(&mut self.bridge.context.pending_runnables);
-        for runnable in pending {
-            let DalvikValue::Object { class_name, .. } = &runnable else { continue };
-            if let Some((didx, method)) = find_method_across_dexes(&self.dexes, class_name, "run") {
-                self.vm.execute_method_multi(
-                    &self.dexes,
-                    didx,
-                    &method,
-                    &[runnable],
-                    &mut self.bridge,
-                    &mut self.trace,
-                ).map_err(|e| e.to_string())?;
-            }
-        }
+        self.step_android_message_queue()?;
         Ok(self.trace.instructions_executed.saturating_sub(before))
     }
 
