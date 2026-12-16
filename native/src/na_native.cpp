@@ -81,3 +81,15 @@ extern "C" void na_native_gl_clear(uint32_t mask) {
 extern "C" void na_native_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) {
     na::gles::host_gl_viewport(x, y, w, h);
 }
+
+extern "C" void na_native_gl_enable(uint32_t cap) {
+    na::gles::host_gl_enable(cap);
+}
+
+extern "C" void na_native_gl_disable(uint32_t cap) {
+    na::gles::host_gl_disable(cap);
+}
+
+extern "C" void na_native_gl_blend_func(uint32_t sfactor, uint32_t dfactor) {
+    na::gles::host_gl_blend_func(sfactor, dfactor);
+}

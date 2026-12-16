@@ -139,11 +139,26 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                     let surf_res = session.step_gl_surface_created(820, 540);
                     let frame_res = session.step_gl_draw_frame();
                     println!(
-                        "GLSurfaceView Lifecycle: onSurfaceCreated={:?} | onDrawFrame={:?} | GL calls={}",
+                        "GLSurfaceView Lifecycle: onSurfaceCreated={:?} | onDrawFrame={:?} | GL calls={} ({})",
                         surf_res,
                         frame_res,
-                        session.gl_draw_calls()
+                        session.gl_draw_calls(),
+                        session.gl_call_names().join(", ")
                     );
+                    if !session.unhandled_calls().is_empty() {
+                        println!(
+                            "  Pendentes após GL frame ({}): {}",
+                            session.unhandled_calls().len(),
+                            session
+                                .unhandled_calls()
+                                .iter()
+                                .rev()
+                                .take(8)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
                 }
             }
         }

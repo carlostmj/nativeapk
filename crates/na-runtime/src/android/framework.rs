@@ -184,9 +184,16 @@ impl FrameworkState {
 
     fn handle_activity(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         match method_name {
-            "<init>" | "onCreate" | "finish" | "runOnUiThread" => {
-                HostCallOutcome::Handled(DalvikValue::Void)
-            }
+            "<init>"
+            | "onCreate"
+            | "finish"
+            | "runOnUiThread"
+            | "setRequestedOrientation"
+            | "setVolumeControlStream" => HostCallOutcome::Handled(DalvikValue::Void),
+            "getOnBackInvokedDispatcher" => HostCallOutcome::Handled(DalvikValue::Object {
+                id: 2021,
+                class_name: "Landroid/window/OnBackInvokedDispatcher;".into(),
+            }),
             "getWindow" => HostCallOutcome::Handled(DalvikValue::Object {
                 id: 2020,
                 class_name: "Landroid/view/Window;".into(),

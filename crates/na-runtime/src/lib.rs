@@ -12,8 +12,8 @@ pub use android::{
 };
 pub use ffi::{
     call_jni_onload, clear_native_assets, find_elf_export, gl_attach_window, gl_begin_frame,
-    gl_clear, gl_clear_color, gl_detach_window, gl_end_frame, gl_render_frame, gl_viewport,
-    inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64, load_elf_x86_64_bytes,
+    gl_blend_func, gl_clear, gl_clear_color, gl_detach_window, gl_disable, gl_enable,
+    gl_end_frame, gl_render_frame, gl_viewport, inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64, load_elf_x86_64_bytes,
     native_asset_count, probe_gpu_opengl, query_native_core, register_native_asset,
     run_native_activity, smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch,
     ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs,

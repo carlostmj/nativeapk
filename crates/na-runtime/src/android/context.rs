@@ -19,6 +19,8 @@ pub enum ContextClass {
     AssetManager,
     GLSurfaceView,
     AudioManager,
+    MediaBuilder,
+    HardwareService,
     SharedPreferences,
     SharedPreferencesEditor,
     Handler,
@@ -51,6 +53,15 @@ impl ContextClass {
             "Landroid/content/res/AssetManager;" => Self::AssetManager,
             "Landroid/opengl/GLSurfaceView;" => Self::GLSurfaceView,
             "Landroid/media/AudioManager;" => Self::AudioManager,
+            "Landroid/media/AudioAttributes$Builder;"
+            | "Landroid/media/SoundPool$Builder;" => Self::MediaBuilder,
+            "Landroid/os/VibratorManager;"
+            | "Landroid/os/Vibrator;"
+            | "Landroid/os/HandlerThread;"
+            | "Landroid/media/SoundPool;"
+            | "Landroid/content/res/AssetFileDescriptor;"
+            | "Landroid/hardware/display/DisplayManager;"
+            | "Landroid/window/OnBackInvokedDispatcher;" => Self::HardwareService,
             "Landroid/content/SharedPreferences;" => Self::SharedPreferences,
             "Landroid/content/SharedPreferences$Editor;" => Self::SharedPreferencesEditor,
             "Landroid/os/Handler;" => Self::Handler,
@@ -89,6 +100,7 @@ pub struct ContextState {
     pub gl_surface_requested: bool,
     pub gl_renderer: Option<DalvikValue>,
     pub gl_draw_calls: u32,
+    pub gl_call_names: Vec<String>,
     pub started_intents: Vec<String>,
 }
 
@@ -139,6 +151,24 @@ impl ContextState {
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
             ContextClass::AudioManager => HostCallOutcome::Handled(DalvikValue::Int(0)),
+            ContextClass::MediaBuilder => match method_name {
+                "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+                "build" => match class_desc {
+                    "Landroid/media/AudioAttributes$Builder;" => {
+                        obj("Landroid/media/AudioAttributes;", 2060)
+                    }
+                    _ => obj("Landroid/media/SoundPool;", 2061),
+                },
+                _ => HostCallOutcome::Handled(args.first().cloned().unwrap_or(DalvikValue::Null)),
+            },
+            ContextClass::HardwareService => match method_name {
+                "getDefaultVibrator" => obj("Landroid/os/Vibrator;", 2062),
+                "getDisplay" => obj("Landroid/view/Display;", 2003),
+                "getLooper" => obj("Landroid/os/Looper;", 2008),
+                "hasVibrator" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                "load" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
             ContextClass::SharedPreferences => match method_name {
                 "edit" => obj("Landroid/content/SharedPreferences$Editor;", 2007),
                 "getBoolean" => HostCallOutcome::Handled(DalvikValue::Int(0)),
@@ -181,7 +211,7 @@ impl ContextState {
             "getAssets" => obj("Landroid/content/res/AssetManager;", 2006),
             "getSharedPreferences" => obj("Landroid/content/SharedPreferences;", 2011),
             "getSystemService" => obj("Landroid/view/WindowManager;", 2002),
-            "getFilesDir" | "getCacheDir" => obj("Ljava/io/File;", 2012),
+            "getFilesDir" | "getCacheDir" | "getExternalFilesDir" => obj("Ljava/io/File;", 2012),
             "startActivity" => {
                 self.started_intents.push("startActivity".into());
                 HostCallOutcome::Handled(DalvikValue::Void)
@@ -246,6 +276,9 @@ impl ContextState {
 
     fn handle_gl_es(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         self.gl_draw_calls += 1;
+        if self.gl_call_names.len() < 32 {
+            self.gl_call_names.push(method_name.to_string());
+        }
         // GL10 métodos de instância têm `this` em args[0], GLES20 estáticos começam em args[0].
         let off = usize::from(matches!(
             args.first(),
@@ -278,6 +311,22 @@ impl ContextState {
             "glViewport" => {
                 let i = |idx: usize| args.get(off + idx).map(DalvikValue::as_int).unwrap_or(0);
                 crate::ffi::gl_viewport(i(0), i(1), i(2), i(3));
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glEnable" => {
+                let cap = args.get(off).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                crate::ffi::gl_enable(cap);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glDisable" => {
+                let cap = args.get(off).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                crate::ffi::gl_disable(cap);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glBlendFunc" => {
+                let sf = args.get(off).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                let df = args.get(off + 1).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                crate::ffi::gl_blend_func(sf, df);
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
             "glGetError" => HostCallOutcome::Handled(DalvikValue::Int(0)),

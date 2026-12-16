@@ -121,6 +121,22 @@ impl DalvikSession {
         self.bridge.context.gl_draw_calls
     }
 
+    pub fn gl_call_names(&self) -> &[String] {
+        &self.bridge.context.gl_call_names
+    }
+
+    pub fn unhandled_calls(&self) -> &[String] {
+        &self.trace.unhandled_calls
+    }
+
+    pub fn resolved_jni_exports(&self) -> &[String] {
+        &self.bridge.framework.resolved_jni_exports
+    }
+
+    pub fn recent_calls(&self) -> &[String] {
+        &self.trace.recent_calls
+    }
+
     pub fn loaded_elf_modules(&self) -> &[u32] {
         &self.bridge.framework.loaded_elf_modules
     }

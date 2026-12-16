@@ -13,6 +13,7 @@ pub enum JdkClass {
     AtomicReference,
     WeakReference,
     Thread,
+    File,
     StackTraceElement,
     Objects,
     Class,
@@ -30,15 +31,20 @@ impl JdkClass {
     pub fn from_descriptor(desc: &str) -> Self {
         match desc {
             "Ljava/lang/String;" => Self::String,
-            "Ljava/util/HashMap;" | "Ljava/util/WeakHashMap;" | "Ljava/util/LinkedHashMap;" => {
-                Self::HashMap
-            }
+            "Ljava/util/HashMap;"
+            | "Ljava/util/AbstractMap;"
+            | "Ljava/util/WeakHashMap;"
+            | "Ljava/util/LinkedHashMap;" => Self::HashMap,
             "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => Self::HashSet,
-            "Ljava/util/ArrayList;" => Self::ArrayList,
+            "Ljava/util/ArrayList;"
+            | "Ljava/util/LinkedList;"
+            | "Ljava/util/AbstractList;"
+            | "Ljava/util/AbstractCollection;" => Self::ArrayList,
             "Ljava/util/concurrent/CopyOnWriteArraySet;" => Self::CopyOnWriteArraySet,
             "Ljava/util/concurrent/atomic/AtomicReference;" => Self::AtomicReference,
             "Ljava/lang/ref/WeakReference;" => Self::WeakReference,
             "Ljava/lang/Thread;" => Self::Thread,
+            "Ljava/io/File;" => Self::File,
             "Ljava/lang/StackTraceElement;" => Self::StackTraceElement,
             "Ljava/util/Objects;" => Self::Objects,
             "Ljava/lang/Class;" => Self::Class,
@@ -84,6 +90,7 @@ impl JdkStore {
                 self.handle_ref(method_name, args)
             }
             JdkClass::Thread => handle_thread(method_name),
+            JdkClass::File => handle_file(method_name),
             JdkClass::StackTraceElement => handle_stack_trace_element(method_name),
             JdkClass::Objects => handle_objects(method_name, args),
             JdkClass::Class => handle_class(method_name, args),
@@ -201,7 +208,11 @@ impl JdkStore {
 
     fn handle_list(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(id) = obj_id(args.first()) else {
-            return HostCallOutcome::Handled(DalvikValue::Null);
+            return match method_name {
+                "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+                "size" | "contains" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                _ => HostCallOutcome::Handled(DalvikValue::Null),
+            };
         };
         match method_name {
             "<init>" => {
@@ -212,6 +223,32 @@ impl JdkStore {
                 let item = args.get(1).cloned().unwrap_or(DalvikValue::Null);
                 self.lists.entry(id).or_default().push(item);
                 HostCallOutcome::Handled(DalvikValue::Int(1))
+            }
+            "clear" => {
+                if let Some(l) = self.lists.get_mut(&id) {
+                    l.clear();
+                }
+                if let Some(s) = self.sets.get_mut(&id) {
+                    s.clear();
+                }
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "poll" | "removeFirst" => {
+                let first = self
+                    .lists
+                    .get_mut(&id)
+                    .and_then(|l| if l.is_empty() { None } else { Some(l.remove(0)) })
+                    .unwrap_or(DalvikValue::Null);
+                HostCallOutcome::Handled(first)
+            }
+            "contains" => {
+                let item = args.get(1);
+                let hit = self
+                    .lists
+                    .get(&id)
+                    .map(|l| item.map(|v| l.contains(v)).unwrap_or(false))
+                    .unwrap_or(false);
+                HostCallOutcome::Handled(DalvikValue::Int(i32::from(hit)))
             }
             "get" => {
                 let idx = args.get(1).map(DalvikValue::as_int).unwrap_or(-1);
@@ -226,11 +263,21 @@ impl JdkStore {
                 HostCallOutcome::Handled(val)
             }
             "size" => {
-                let sz = self.lists.get(&id).map(|l| l.len() as i32).unwrap_or(0);
+                let sz = self
+                    .lists
+                    .get(&id)
+                    .map(|l| l.len() as i32)
+                    .or_else(|| self.sets.get(&id).map(|s| s.len() as i32))
+                    .unwrap_or(0);
                 HostCallOutcome::Handled(DalvikValue::Int(sz))
             }
             "isEmpty" => {
-                let empty = self.lists.get(&id).map(|l| l.is_empty()).unwrap_or(true);
+                let empty = self
+                    .lists
+                    .get(&id)
+                    .map(|l| l.is_empty())
+                    .or_else(|| self.sets.get(&id).map(|s| s.is_empty()))
+                    .unwrap_or(true);
                 HostCallOutcome::Handled(DalvikValue::Int(i32::from(empty)))
             }
             _ => HostCallOutcome::Unhandled,
@@ -298,6 +345,15 @@ fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         "length" => HostCallOutcome::Handled(DalvikValue::Int(s.len() as i32)),
         "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.is_empty()))),
         "trim" => HostCallOutcome::Handled(DalvikValue::String(s.trim().to_string())),
+        "concat" => {
+            let rhs = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::String(format!("{s}{rhs}")))
+        }
+        "replace" => {
+            let from = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            let to = args.get(2).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::String(s.replace(&from, &to)))
+        }
         "valueOf" => HostCallOutcome::Handled(DalvikValue::String(s)),
         _ => HostCallOutcome::Unhandled,
     }
@@ -314,7 +370,19 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
             id: 9002,
             class_name: "[Ljava/lang/StackTraceElement;".into(),
         }),
+        "start" => HostCallOutcome::Handled(DalvikValue::Void),
         _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn handle_file(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+        "getAbsolutePath" | "getPath" => {
+            HostCallOutcome::Handled(DalvikValue::String("./na_data".into()))
+        }
+        "exists" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+        _ => HostCallOutcome::Handled(DalvikValue::Void),
     }
 }
 

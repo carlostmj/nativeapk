@@ -42,5 +42,8 @@ void end_surface_frame() noexcept;
 void host_gl_clear_color(float r, float g, float b, float a) noexcept;
 void host_gl_clear(uint32_t mask) noexcept;
 void host_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept;
+void host_gl_enable(uint32_t cap) noexcept;
+void host_gl_disable(uint32_t cap) noexcept;
+void host_gl_blend_func(uint32_t sfactor, uint32_t dfactor) noexcept;
 
 } // namespace na::gles

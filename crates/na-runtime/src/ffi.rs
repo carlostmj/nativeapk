@@ -284,6 +284,9 @@ extern "C" {
     fn na_native_gl_clear_color(r: f32, g: f32, b: f32, a: f32);
     fn na_native_gl_clear(mask: u32);
     fn na_native_gl_viewport(x: i32, y: i32, w: i32, h: i32);
+    fn na_native_gl_enable(cap: u32);
+    fn na_native_gl_disable(cap: u32);
+    fn na_native_gl_blend_func(sfactor: u32, dfactor: u32);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +543,18 @@ pub fn gl_clear(mask: u32) {
 
 pub fn gl_viewport(x: i32, y: i32, w: i32, h: i32) {
     unsafe { na_native_gl_viewport(x, y, w, h) }
+}
+
+pub fn gl_enable(cap: u32) {
+    unsafe { na_native_gl_enable(cap) }
+}
+
+pub fn gl_disable(cap: u32) {
+    unsafe { na_native_gl_disable(cap) }
+}
+
+pub fn gl_blend_func(sfactor: u32, dfactor: u32) {
+    unsafe { na_native_gl_blend_func(sfactor, dfactor) }
 }
 
 pub fn register_native_asset(path: &str, bytes: &[u8]) {

@@ -225,6 +225,170 @@ NA_SYSV_ABI void shim_gl_delete_textures(int32_t n, const uint32_t* textures) {
 #endif
 }
 
+#if defined(_WIN32)
+template <typename FnPtr>
+FnPtr load_wgl_proc(const char* name) noexcept {
+    const auto addr = reinterpret_cast<uintptr_t>(wglGetProcAddress(name));
+    return reinterpret_cast<FnPtr>(addr);
+}
+#endif
+
+NA_SYSV_ABI uint32_t shim_gl_create_shader(uint32_t type) {
+#if defined(_WIN32)
+    using Fn = uint32_t(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glCreateShader")) return fn(type);
+#endif
+    (void)type;
+    return 1;
+}
+
+NA_SYSV_ABI void shim_gl_shader_source(
+    uint32_t shader, int32_t count, const char* const* str, const int32_t* len) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, int32_t, const char* const*, const int32_t*);
+    if (auto fn = load_wgl_proc<Fn>("glShaderSource")) fn(shader, count, str, len);
+#else
+    (void)shader; (void)count; (void)str; (void)len;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_compile_shader(uint32_t shader) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glCompileShader")) fn(shader);
+#else
+    (void)shader;
+#endif
+}
+
+NA_SYSV_ABI uint32_t shim_gl_create_program() {
+#if defined(_WIN32)
+    using Fn = uint32_t(WINAPI*)();
+    if (auto fn = load_wgl_proc<Fn>("glCreateProgram")) return fn();
+#endif
+    return 1;
+}
+
+NA_SYSV_ABI void shim_gl_attach_shader(uint32_t program, uint32_t shader) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glAttachShader")) fn(program, shader);
+#else
+    (void)program; (void)shader;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_link_program(uint32_t program) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glLinkProgram")) fn(program);
+#else
+    (void)program;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_use_program(uint32_t program) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glUseProgram")) fn(program);
+#else
+    (void)program;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_get_shaderiv(uint32_t shader, uint32_t pname, int32_t* params) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, uint32_t, int32_t*);
+    if (auto fn = load_wgl_proc<Fn>("glGetShaderiv")) { fn(shader, pname, params); return; }
+#endif
+    if (params) *params = 1;
+    (void)shader; (void)pname;
+}
+
+NA_SYSV_ABI void shim_gl_get_programiv(uint32_t program, uint32_t pname, int32_t* params) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, uint32_t, int32_t*);
+    if (auto fn = load_wgl_proc<Fn>("glGetProgramiv")) { fn(program, pname, params); return; }
+#endif
+    if (params) *params = 1;
+    (void)program; (void)pname;
+}
+
+NA_SYSV_ABI int32_t shim_gl_get_uniform_location(uint32_t program, const char* name) {
+#if defined(_WIN32)
+    using Fn = int32_t(WINAPI*)(uint32_t, const char*);
+    if (auto fn = load_wgl_proc<Fn>("glGetUniformLocation")) return fn(program, name);
+#endif
+    (void)program; (void)name;
+    return 0;
+}
+
+NA_SYSV_ABI int32_t shim_gl_get_attrib_location(uint32_t program, const char* name) {
+#if defined(_WIN32)
+    using Fn = int32_t(WINAPI*)(uint32_t, const char*);
+    if (auto fn = load_wgl_proc<Fn>("glGetAttribLocation")) return fn(program, name);
+#endif
+    (void)program; (void)name;
+    return 0;
+}
+
+NA_SYSV_ABI void shim_gl_enable_vertex_attrib_array(uint32_t index) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glEnableVertexAttribArray")) fn(index);
+#else
+    (void)index;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_vertex_attrib_pointer(
+    uint32_t index, int32_t size, uint32_t type, uint8_t norm, int32_t stride, const void* ptr) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void*);
+    if (auto fn = load_wgl_proc<Fn>("glVertexAttribPointer")) {
+        fn(index, size, type, norm, stride, ptr);
+    }
+#else
+    (void)index; (void)size; (void)type; (void)norm; (void)stride; (void)ptr;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_gen_buffers(int32_t n, uint32_t* buffers) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(int32_t, uint32_t*);
+    if (auto fn = load_wgl_proc<Fn>("glGenBuffers")) fn(n, buffers);
+#else
+    (void)n; (void)buffers;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_bind_buffer(uint32_t target, uint32_t buffer) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glBindBuffer")) fn(target, buffer);
+#else
+    (void)target; (void)buffer;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_buffer_data(uint32_t target, intptr_t size, const void* data, uint32_t usage) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t, intptr_t, const void*, uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glBufferData")) fn(target, size, data, usage);
+#else
+    (void)target; (void)size; (void)data; (void)usage;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_active_texture(uint32_t texture) {
+#if defined(_WIN32)
+    using Fn = void(WINAPI*)(uint32_t);
+    if (auto fn = load_wgl_proc<Fn>("glActiveTexture")) fn(texture);
+#else
+    (void)texture;
+#endif
+}
+
 // --- EGL Shims ---
 NA_SYSV_ABI void* shim_egl_get_display(void*) { return reinterpret_cast<void*>(1); }
 NA_SYSV_ABI uint32_t shim_egl_initialize(void*, int32_t* maj, int32_t* min) {
@@ -283,6 +447,23 @@ const GlesEntry kGlesTable[] = {
     {"glTexImage2D", reinterpret_cast<void*>(&shim_gl_tex_image_2d)},
     {"glTexParameteri", reinterpret_cast<void*>(&shim_gl_tex_parameteri)},
     {"glDeleteTextures", reinterpret_cast<void*>(&shim_gl_delete_textures)},
+    {"glCreateShader", reinterpret_cast<void*>(&shim_gl_create_shader)},
+    {"glShaderSource", reinterpret_cast<void*>(&shim_gl_shader_source)},
+    {"glCompileShader", reinterpret_cast<void*>(&shim_gl_compile_shader)},
+    {"glCreateProgram", reinterpret_cast<void*>(&shim_gl_create_program)},
+    {"glAttachShader", reinterpret_cast<void*>(&shim_gl_attach_shader)},
+    {"glLinkProgram", reinterpret_cast<void*>(&shim_gl_link_program)},
+    {"glUseProgram", reinterpret_cast<void*>(&shim_gl_use_program)},
+    {"glGetShaderiv", reinterpret_cast<void*>(&shim_gl_get_shaderiv)},
+    {"glGetProgramiv", reinterpret_cast<void*>(&shim_gl_get_programiv)},
+    {"glGetUniformLocation", reinterpret_cast<void*>(&shim_gl_get_uniform_location)},
+    {"glGetAttribLocation", reinterpret_cast<void*>(&shim_gl_get_attrib_location)},
+    {"glEnableVertexAttribArray", reinterpret_cast<void*>(&shim_gl_enable_vertex_attrib_array)},
+    {"glVertexAttribPointer", reinterpret_cast<void*>(&shim_gl_vertex_attrib_pointer)},
+    {"glGenBuffers", reinterpret_cast<void*>(&shim_gl_gen_buffers)},
+    {"glBindBuffer", reinterpret_cast<void*>(&shim_gl_bind_buffer)},
+    {"glBufferData", reinterpret_cast<void*>(&shim_gl_buffer_data)},
+    {"glActiveTexture", reinterpret_cast<void*>(&shim_gl_active_texture)},
     {"eglGetDisplay", reinterpret_cast<void*>(&shim_egl_get_display)},
     {"eglInitialize", reinterpret_cast<void*>(&shim_egl_initialize)},
     {"eglChooseConfig", reinterpret_cast<void*>(&shim_egl_choose_config)},
@@ -472,6 +653,36 @@ void host_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept {
     }
 #else
     (void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
+void host_gl_enable(uint32_t cap) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glEnable(cap);
+    }
+#else
+    (void)cap;
+#endif
+}
+
+void host_gl_disable(uint32_t cap) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glDisable(cap);
+    }
+#else
+    (void)cap;
+#endif
+}
+
+void host_gl_blend_func(uint32_t sfactor, uint32_t dfactor) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glBlendFunc(sfactor, dfactor);
+    }
+#else
+    (void)sfactor; (void)dfactor;
 #endif
 }
 
