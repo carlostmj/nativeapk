@@ -98,11 +98,19 @@ int main() {
     const uint64_t arm64_ret = na::arm64::execute_snippet(arm64_prog, 5, cpu);
     assert(arm64_ret == 42);
 
+    const NaAudioProbeReport audio = na_native_probe_audio();
+    assert(audio.backend != NA_AUDIO_NONE);
+    na_native_clear_input_events();
+    na_native_push_motion_event(0, 100.0f, 200.0f, 0);
+    assert(na_native_input_queue_count() == 1);
+    na_native_clear_input_events();
+
     std::cout << "[na_native_selftest] ABI v" << info.abi_version
               << " | OS=" << os_name(info.host_os)
               << " | ARCH=" << arch_name(info.host_arch)
               << " | ELF mapped @ 0x" << std::hex << loaded.mapped_base << std::dec
               << " | GPU=" << gpu.renderer << " (" << gpu.version << ")"
+              << " | AudioDevices=" << audio.device_count
               << " | ARM64 snippet=42\n";
     return 0;
 }

@@ -1,10 +1,11 @@
 use std::env;
 
-use na_runtime::{probe_gpu_opengl, query_native_core};
+use na_runtime::{probe_audio_backend, probe_gpu_opengl, query_native_core};
 
 pub fn execute() {
     let native = query_native_core();
     let gpu = probe_gpu_opengl();
+    let audio = probe_audio_backend();
     println!("=== NativeAPK System Check ===");
     println!("OS alvo: {}", env::consts::OS);
     println!("Arch alvo: {}", env::consts::ARCH);
@@ -24,5 +25,9 @@ pub fn execute() {
     println!(
         "GPU / OpenGL Bridge: backend={} | context={} | vendor={} | renderer={} | version={}",
         gpu.backend, gpu.context_created, gpu.vendor, gpu.renderer, gpu.version
+    );
+    println!(
+        "Audio / Input Bridge: backend={} | ready={} | devices={} | active_streams={}",
+        audio.backend, audio.ready, audio.device_count, audio.active_streams
     );
 }

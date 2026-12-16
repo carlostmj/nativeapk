@@ -12,6 +12,7 @@ add_library(na_native STATIC
     src/jni_bridge.cpp
     src/native_activity.cpp
     src/gles_bridge.cpp
+    src/input_audio_bridge.cpp
     src/arm64_decoder.cpp
     src/elf_loader.cpp
     src/na_native.cpp
@@ -23,7 +24,7 @@ target_include_directories(na_native
 )
 
 if(WIN32)
-    target_link_libraries(na_native PUBLIC opengl32 gdi32 user32)
+    target_link_libraries(na_native PUBLIC opengl32 gdi32 user32 winmm)
 endif()
 
 if(MSVC)

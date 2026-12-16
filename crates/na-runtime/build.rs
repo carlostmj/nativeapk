@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/src/jni_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/native_activity.cpp");
     println!("cargo:rerun-if-changed=../../native/src/gles_bridge.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/input_audio_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/arm64_decoder.cpp");
     println!("cargo:rerun-if-changed=../../native/src/elf_loader.cpp");
     println!("cargo:rerun-if-changed=../../native/include/na_native.h");
@@ -15,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/include/na_jni.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_native_activity.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_gles.hpp");
+    println!("cargo:rerun-if-changed=../../native/include/na_input_audio.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_arm64.hpp");
 
     cc::Build::new()
@@ -27,6 +29,7 @@ fn main() {
         .file("../../native/src/jni_bridge.cpp")
         .file("../../native/src/native_activity.cpp")
         .file("../../native/src/gles_bridge.cpp")
+        .file("../../native/src/input_audio_bridge.cpp")
         .file("../../native/src/arm64_decoder.cpp")
         .file("../../native/src/elf_loader.cpp")
         .file("../../native/src/na_native.cpp")
@@ -36,5 +39,6 @@ fn main() {
         println!("cargo:rustc-link-lib=opengl32");
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
+        println!("cargo:rustc-link-lib=winmm");
     }
 }

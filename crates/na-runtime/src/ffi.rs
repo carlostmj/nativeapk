@@ -303,6 +303,71 @@ extern "C" {
     fn na_native_gl_enable(cap: u32);
     fn na_native_gl_disable(cap: u32);
     fn na_native_gl_blend_func(sfactor: u32, dfactor: u32);
+    fn na_native_probe_audio() -> NaAudioProbeReportRaw;
+    fn na_native_push_motion_event(action: i32, x: f32, y: f32, pointer_id: i32);
+    fn na_native_push_key_event(action: i32, key_code: i32);
+    fn na_native_input_queue_count() -> u32;
+    fn na_native_clear_input_events();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AudioBackend {
+    None = 0,
+    Win32WaveOut = 1,
+    LinuxPulse = 2,
+}
+
+impl AudioBackend {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::Win32WaveOut,
+            2 => Self::LinuxPulse,
+            _ => Self::None,
+        }
+    }
+}
+
+impl fmt::Display for AudioBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Win32WaveOut => f.write_str("win32-waveout"),
+            Self::LinuxPulse => f.write_str("linux-pulse"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MotionAction {
+    Down = 0,
+    Up = 1,
+    Move = 2,
+    Cancel = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum KeyAction {
+    Down = 0,
+    Up = 1,
+}
+
+#[repr(C)]
+struct NaAudioProbeReportRaw {
+    backend: u32,
+    ready: u8,
+    device_count: u32,
+    active_streams: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioProbeReport {
+    pub backend: AudioBackend,
+    pub ready: bool,
+    pub device_count: u32,
+    pub active_streams: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +672,32 @@ pub fn gl_disable(cap: u32) {
 
 pub fn gl_blend_func(sfactor: u32, dfactor: u32) {
     unsafe { na_native_gl_blend_func(sfactor, dfactor) }
+}
+
+pub fn probe_audio_backend() -> AudioProbeReport {
+    let raw = unsafe { na_native_probe_audio() };
+    AudioProbeReport {
+        backend: AudioBackend::from_raw(raw.backend),
+        ready: raw.ready != 0,
+        device_count: raw.device_count,
+        active_streams: raw.active_streams,
+    }
+}
+
+pub fn push_motion_event(action: MotionAction, x: f32, y: f32, pointer_id: i32) {
+    unsafe { na_native_push_motion_event(action as i32, x, y, pointer_id) }
+}
+
+pub fn push_key_event(action: KeyAction, key_code: i32) {
+    unsafe { na_native_push_key_event(action as i32, key_code) }
+}
+
+pub fn input_queue_count() -> u32 {
+    unsafe { na_native_input_queue_count() }
+}
+
+pub fn clear_input_events() {
+    unsafe { na_native_clear_input_events() }
 }
 
 pub fn register_native_asset(path: &str, bytes: &[u8]) {

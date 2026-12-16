@@ -1,6 +1,7 @@
 #include "na_assets.hpp"
 #include "na_bionic.hpp"
 #include "na_gles.hpp"
+#include "na_input_audio.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -169,10 +170,6 @@ NA_SYSV_ABI void shim_native_window_release(void*) {}
 
 NA_SYSV_ABI void* shim_looper_prepare(int) { return reinterpret_cast<void*>(0x4001); }
 NA_SYSV_ABI int32_t shim_looper_poll_all(int, int*, int*, void**) { return -1; }
-NA_SYSV_ABI int32_t shim_input_queue_get_event(void*, void**) { return -1; }
-NA_SYSV_ABI int32_t shim_input_queue_pre_dispatch(void*, void*) { return 0; }
-NA_SYSV_ABI void shim_input_queue_finish_event(void*, void*, int) {}
-NA_SYSV_ABI int32_t shim_input_event_get_type(void*) { return 0; }
 NA_SYSV_ABI void* shim_config_new() { return reinterpret_cast<void*>(0x4002); }
 NA_SYSV_ABI void shim_config_from_asset_manager(void*, void*) {}
 NA_SYSV_ABI void shim_config_delete(void*) {}
@@ -262,10 +259,6 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("ANativeWindow_release", &shim_native_window_release, GraphicsStub),
     SYM_ENTRY("ALooper_prepare", &shim_looper_prepare, Threading),
     SYM_ENTRY("ALooper_pollAll", &shim_looper_poll_all, Threading),
-    SYM_ENTRY("AInputQueue_getEvent", &shim_input_queue_get_event, GraphicsStub),
-    SYM_ENTRY("AInputQueue_preDispatchEvent", &shim_input_queue_pre_dispatch, GraphicsStub),
-    SYM_ENTRY("AInputQueue_finishEvent", &shim_input_queue_finish_event, GraphicsStub),
-    SYM_ENTRY("AInputEvent_getType", &shim_input_event_get_type, GraphicsStub),
     SYM_ENTRY("AConfiguration_new", &shim_config_new, GraphicsStub),
     SYM_ENTRY("AConfiguration_fromAssetManager", &shim_config_from_asset_manager, GraphicsStub),
     SYM_ENTRY("AConfiguration_delete", &shim_config_delete, GraphicsStub),
@@ -290,6 +283,12 @@ ResolvedSymbol resolve_symbol(const char* name) noexcept {
         }
         if (void* gles_addr = na::gles::resolve_gles_symbol(name)) {
             return ResolvedSymbol{gles_addr, SymbolCategory::GraphicsStub};
+        }
+        if (void* input_addr = na::input::resolve_input_symbol(name)) {
+            return ResolvedSymbol{input_addr, SymbolCategory::GraphicsStub};
+        }
+        if (void* audio_addr = na::audio::resolve_audio_symbol(name)) {
+            return ResolvedSymbol{audio_addr, SymbolCategory::Io};
         }
     }
     return ResolvedSymbol{

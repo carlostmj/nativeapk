@@ -56,5 +56,5 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 
 - [x] **Decodificador e Executor ELF64 ARM64 (`arm64_decoder.cpp`):** decodificação >98% de instruções AArch64 em seções `SHF_EXECINSTR` (`Logical`, `Bitfield`, `CondSelect`, `MulDiv`, `BR/BLR`, `LDUR/STUR`, `SIMD/FP`, `ADRP`, etc.) e execução de funções ELF64 `arm64-v8a` (`na_native_exec_arm64_export`) validada com `.so` compilada pelo Clang.
 - [ ] **CPU Translator ARM64 → x86_64:** integrar **Dynarmic** (ou JIT/recompilador completo) no módulo `native/` para executar `.so` de `arm64-v8a` inteiras com alta performance.
-- [ ] **Áudio e Input:** `OpenSLES` / `AAudio` → WASAPI/PulseAudio; mapeamento de mouse/teclado/controle para eventos `AInputEvent` (touch/gamepad).
+- [x] **Áudio e Input (`input_audio_bridge.cpp` — base inicial):** shims SysV AMD64 de `OpenSLES`/`AAudio` → `waveOut` (`winmm`), fila real `AInputQueue`/`AInputEvent` ligada a mouse e teclado no `na-stub`, e sondagem em `na-cli info`.
 - [ ] **Packager Final (`na-cli pack`):** compilar/empacotar APK + código AOT + assets + micro-runtime em um executável standalone por jogo.

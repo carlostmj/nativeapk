@@ -1,5 +1,6 @@
 #include "na_assets.hpp"
 #include "na_gles.hpp"
+#include "na_input_audio.hpp"
 #include "na_jni.hpp"
 #include "na_native.h"
 
@@ -92,4 +93,30 @@ extern "C" void na_native_gl_disable(uint32_t cap) {
 
 extern "C" void na_native_gl_blend_func(uint32_t sfactor, uint32_t dfactor) {
     na::gles::host_gl_blend_func(sfactor, dfactor);
+}
+
+extern "C" NaAudioProbeReport na_native_probe_audio(void) {
+    const auto a = na::audio::probe_audio_backend();
+    return NaAudioProbeReport{
+        .backend = static_cast<NaAudioBackend>(static_cast<uint32_t>(a.backend)),
+        .ready = a.ready,
+        .device_count = a.device_count,
+        .active_streams = a.active_streams,
+    };
+}
+
+extern "C" void na_native_push_motion_event(int32_t action, float x, float y, int32_t pointer_id) {
+    na::input::push_motion_event(static_cast<na::input::MotionAction>(action), x, y, pointer_id);
+}
+
+extern "C" void na_native_push_key_event(int32_t action, int32_t key_code) {
+    na::input::push_key_event(static_cast<na::input::KeyAction>(action), key_code);
+}
+
+extern "C" uint32_t na_native_input_queue_count(void) {
+    return na::input::pending_count();
+}
+
+extern "C" void na_native_clear_input_events(void) {
+    na::input::clear_events();
 }

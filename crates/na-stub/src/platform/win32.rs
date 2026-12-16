@@ -7,7 +7,7 @@ use std::ptr::{null, null_mut};
 use na_packager::StubManifest;
 use na_runtime::{
     gl_attach_window, gl_begin_frame, gl_detach_window, gl_end_frame, gl_render_frame,
-    DalvikSession,
+    push_key_event, push_motion_event, DalvikSession, KeyAction, MotionAction,
 };
 
 use crate::mode::StubRenderMode;
@@ -37,6 +37,10 @@ const SW_SHOW: i32 = 5;
 const WM_DESTROY: UINT = 0x0002;
 const WM_PAINT: UINT = 0x000F;
 const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
+const WM_MOUSEMOVE: UINT = 0x0200;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_LBUTTONUP: UINT = 0x0202;
 const VK_ESCAPE: WPARAM = 0x1B;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const TRANSPARENT: i32 = 1;
@@ -361,6 +365,32 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN if wparam == VK_ESCAPE => {
             PostQuitMessage(0);
+            0
+        }
+        WM_KEYDOWN => {
+            push_key_event(KeyAction::Down, wparam as i32);
+            0
+        }
+        WM_KEYUP => {
+            push_key_event(KeyAction::Up, wparam as i32);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam as i16) as f32;
+            let y = ((lparam >> 16) as i16) as f32;
+            push_motion_event(MotionAction::Down, x, y, 0);
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam as i16) as f32;
+            let y = ((lparam >> 16) as i16) as f32;
+            push_motion_event(MotionAction::Up, x, y, 0);
+            0
+        }
+        WM_MOUSEMOVE if (wparam & 1) != 0 => {
+            let x = (lparam as i16) as f32;
+            let y = ((lparam >> 16) as i16) as f32;
+            push_motion_event(MotionAction::Move, x, y, 0);
             0
         }
         WM_ERASEBKGND => {

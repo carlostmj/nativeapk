@@ -11,14 +11,16 @@ pub use android::{
     RenderedUiElement,
 };
 pub use ffi::{
-    call_jni_onload, clear_native_assets, exec_arm64_export, find_elf_export, gl_attach_window,
-    gl_begin_frame, gl_blend_func, gl_clear, gl_clear_color, gl_detach_window, gl_disable,
-    gl_enable, gl_end_frame, gl_render_frame, gl_viewport, inspect_arm64_elf_bytes,
-    inspect_elf_bytes, invoke_java_i64, load_elf_x86_64_bytes, native_asset_count,
-    probe_gpu_opengl, query_native_core, register_native_asset, run_native_activity,
-    smoke_test_libgdx_buffer, Arm64AnalysisReport, Arm64ExecReport, ElfArch, ElfInspectReport,
-    ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs, JniCallReport,
-    NativeActivityReport, NativeActivityStatus, NativeCoreInfo, SubsystemState,
+    call_jni_onload, clear_input_events, clear_native_assets, exec_arm64_export, find_elf_export,
+    gl_attach_window, gl_begin_frame, gl_blend_func, gl_clear, gl_clear_color, gl_detach_window,
+    gl_disable, gl_enable, gl_end_frame, gl_render_frame, gl_viewport, input_queue_count,
+    inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64, load_elf_x86_64_bytes,
+    native_asset_count, probe_audio_backend, probe_gpu_opengl, push_key_event, push_motion_event,
+    query_native_core, register_native_asset, run_native_activity, smoke_test_libgdx_buffer,
+    Arm64AnalysisReport, Arm64ExecReport, AudioBackend, AudioProbeReport, ElfArch,
+    ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs,
+    JniCallReport, KeyAction, MotionAction, NativeActivityReport, NativeActivityStatus,
+    NativeCoreInfo, SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,5 +209,19 @@ mod tests {
             panic!("esperava retorno de IntBuffer.get");
         };
         assert_eq!(status, DalvikValue::Int(1));
+    }
+
+    #[test]
+    fn audio_probe_and_input_queue_work_over_ffi() {
+        let audio = probe_audio_backend();
+        assert_ne!(audio.backend, AudioBackend::None);
+
+        clear_input_events();
+        assert_eq!(input_queue_count(), 0);
+        push_motion_event(MotionAction::Down, 120.0, 240.0, 0);
+        push_key_event(KeyAction::Down, 0x20);
+        assert_eq!(input_queue_count(), 2);
+        clear_input_events();
+        assert_eq!(input_queue_count(), 0);
     }
 }

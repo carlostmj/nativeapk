@@ -77,6 +77,19 @@ typedef struct NaArm64ExecReport {
     uint64_t end_pc;
 } NaArm64ExecReport;
 
+typedef enum NaAudioBackend {
+    NA_AUDIO_NONE = 0,
+    NA_AUDIO_WIN32_WAVEOUT = 1,
+    NA_AUDIO_LINUX_PULSE = 2,
+} NaAudioBackend;
+
+typedef struct NaAudioProbeReport {
+    NaAudioBackend backend;
+    uint8_t ready;
+    uint32_t device_count;
+    uint32_t active_streams;
+} NaAudioProbeReport;
+
 typedef enum NaNativeActivityStatus {
     NA_ACTIVITY_OK = 0,
     NA_ACTIVITY_NO_ENTRY_POINT = 1,
@@ -200,6 +213,15 @@ void na_native_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h);
 void na_native_gl_enable(uint32_t cap);
 void na_native_gl_disable(uint32_t cap);
 void na_native_gl_blend_func(uint32_t sfactor, uint32_t dfactor);
+
+/** Sondagem do backend de áudio (`OpenSLES`/`AAudio` → `waveOut`/Pulse). */
+NaAudioProbeReport na_native_probe_audio(void);
+
+/** Enfileira eventos Win32/Linux como `AInputEvent` (`action`: 0=DOWN, 1=UP, 2=MOVE). */
+void na_native_push_motion_event(int32_t action, float x, float y, int32_t pointer_id);
+void na_native_push_key_event(int32_t action, int32_t key_code);
+uint32_t na_native_input_queue_count(void);
+void na_native_clear_input_events(void);
 
 #ifdef __cplusplus
 }
