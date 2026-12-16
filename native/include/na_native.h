@@ -74,6 +74,7 @@ typedef struct NaArm64ExecReport {
     uint8_t found_symbol;
     uint64_t return_value;
     uint32_t steps_executed;
+    uint32_t extern_calls;
     uint64_t end_pc;
 } NaArm64ExecReport;
 

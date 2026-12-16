@@ -82,6 +82,14 @@ enum class MulDivOp : uint8_t {
     Rorv = 7,
 };
 
+enum class Arm64FpOp : uint8_t {
+    None = 0,
+    FmovFromGpr = 1,
+    FmovToGpr = 2,
+    FpLoad = 3,
+    FpStore = 4,
+};
+
 struct DecodedInsn {
     Arm64InsnKind kind = Arm64InsnKind::Unknown;
     uint32_t raw = 0;
@@ -100,6 +108,7 @@ struct DecodedInsn {
     BitfieldKind bitfield_kind = BitfieldKind::Ubfm;
     CondSelectKind csel_kind = CondSelectKind::Csel;
     MulDivOp muldiv_op = MulDivOp::Madd;
+    Arm64FpOp fp_op = Arm64FpOp::None;
     bool is_64bit = true;
     bool set_flags = false;
     bool invert_rm = false;
@@ -107,6 +116,8 @@ struct DecodedInsn {
     bool is_link = false;
     bool is_cbnz = false;
     bool is_cbz_variant = false;
+    bool is_extended_reg = false;
+    uint8_t extend_option = 0;
     uint8_t mem_bytes = 8;
     int64_t imm = 0;
     uint64_t uimm = 0;
@@ -125,6 +136,7 @@ struct Arm64CodeStats {
 
 struct Arm64CpuState {
     std::array<uint64_t, 31> x{};
+    std::array<uint64_t, 32> v{};
     uint64_t sp = 0;
     uint64_t pc = 0;
     bool flag_n = false;
@@ -132,6 +144,7 @@ struct Arm64CpuState {
     bool flag_c = false;
     bool flag_v = false;
     uint32_t steps_executed = 0;
+    uint32_t extern_calls = 0;
 };
 
 DecodedInsn decode_insn(uint32_t word) noexcept;

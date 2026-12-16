@@ -265,6 +265,7 @@ struct NaArm64ExecReportRaw {
     found_symbol: u8,
     return_value: u64,
     steps_executed: u32,
+    extern_calls: u32,
     end_pc: u64,
 }
 
@@ -487,6 +488,7 @@ pub struct Arm64ExecReport {
     pub found_symbol: bool,
     pub return_value: u64,
     pub steps_executed: u32,
+    pub extern_calls: u32,
     pub end_pc: u64,
 }
 
@@ -615,6 +617,7 @@ pub fn exec_arm64_export(
             found_symbol: false,
             return_value: 0,
             steps_executed: 0,
+            extern_calls: 0,
             end_pc: 0,
         };
     };
@@ -626,6 +629,7 @@ pub fn exec_arm64_export(
         found_symbol: raw.found_symbol != 0,
         return_value: raw.return_value,
         steps_executed: raw.steps_executed,
+        extern_calls: raw.extern_calls,
         end_pc: raw.end_pc,
     }
 }

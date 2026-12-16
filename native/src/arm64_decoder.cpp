@@ -1,15 +1,33 @@
 #include "na_arm64.hpp"
+#include "na_assets.hpp"
 #include "na_elf_types.hpp"
+#include "na_gles.hpp"
 #include "na_native.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define NA_SYSV_ABI __attribute__((sysv_abi))
+#else
+#define NA_SYSV_ABI
+#endif
 
 namespace na::arm64 {
 
 namespace {
+
+constexpr uint64_t kImageBaseVa = 0x400000ULL;
+constexpr uint64_t kHeapBaseVa = 0x2000'0000ULL;
+constexpr size_t kHeapSize = 1024 * 1024;
+constexpr uint64_t kStackBaseVa = 0x3000'0000ULL;
+constexpr size_t kStackSize = 128 * 1024;
+constexpr uint64_t kTrampolineBaseVa = 0x7FFF'0000ULL;
 
 constexpr int64_t sign_extend(uint64_t val, unsigned bits) noexcept {
     const uint64_t mask = 1ULL << (bits - 1);
@@ -72,6 +90,21 @@ uint64_t apply_shift(uint64_t val, ShiftKind kind, uint8_t amount, bool is_64bit
     return val;
 }
 
+uint64_t apply_extend(uint64_t val, uint8_t option, uint8_t shift, bool is_64bit) noexcept {
+    uint64_t ext = val;
+    switch (option & 0x7) {
+    case 0: ext = static_cast<uint8_t>(val); break; // UXTB
+    case 1: ext = static_cast<uint16_t>(val); break; // UXTH
+    case 2: ext = static_cast<uint32_t>(val); break; // UXTW
+    case 3: ext = val; break; // UXTX
+    case 4: ext = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(val))); break; // SXTB
+    case 5: ext = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(val))); break; // SXTH
+    case 6: ext = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(val))); break; // SXTW
+    case 7: ext = val; break; // SXTX
+    }
+    return ((ext << (shift & 0x7)) & mask_width(is_64bit));
+}
+
 bool eval_cond(Arm64Cond cond, const Arm64CpuState& c) noexcept {
     switch (cond) {
     case Arm64Cond::Eq: return c.flag_z;
@@ -94,47 +127,259 @@ bool eval_cond(Arm64Cond cond, const Arm64CpuState& c) noexcept {
     }
 }
 
-uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
-                    Arm64CpuState& cpu, size_t max_steps) noexcept {
-    if (!mem_base || mem_size < 4) return 0;
+struct Arm64GuestEnv {
+    uint8_t* image = nullptr;
+    size_t image_size = 0;
+    uint64_t base_va = kImageBaseVa;
+    std::vector<uint8_t> heap;
+    size_t heap_bump = 16;
+    std::vector<uint8_t> stack;
+    std::vector<std::string> trampolines;
+    std::unordered_map<uint64_t, void*> host_handles;
+    uint64_t next_host_handle = 0x5000'0000ULL;
 
-    std::vector<uint8_t> stack(65536, 0);
-    const uint64_t stack_base = reinterpret_cast<uint64_t>(stack.data());
-    if (cpu.sp == 0) {
-        cpu.sp = stack_base + stack.size() - 64;
-    }
-    const uint64_t sentinel_lr = base_va + mem_size;
-    if (cpu.x[30] == 0) {
-        cpu.x[30] = sentinel_lr;
-    }
+    Arm64GuestEnv(uint8_t* img, size_t sz, uint64_t base)
+        : image(img), image_size(sz), base_va(base), heap(kHeapSize, 0), stack(kStackSize, 0) {}
 
-    auto read_mem = [&](uint64_t addr, size_t sz, uint64_t& out) -> bool {
-        if (addr >= stack_base && addr + sz <= stack_base + stack.size()) {
-            out = 0;
-            std::memcpy(&out, reinterpret_cast<const void*>(addr), sz);
-            return true;
+    void* translate_ptr(uint64_t va, size_t len = 1) noexcept {
+        if (va >= base_va && va + len <= base_va + image_size) {
+            return image + (va - base_va);
         }
-        if (addr >= base_va && addr + sz <= base_va + mem_size) {
+        if (va >= kHeapBaseVa && va + len <= kHeapBaseVa + heap.size()) {
+            return heap.data() + (va - kHeapBaseVa);
+        }
+        if (va >= kStackBaseVa && va + len <= kStackBaseVa + stack.size()) {
+            return stack.data() + (va - kStackBaseVa);
+        }
+        return nullptr;
+    }
+
+    const char* translate_cstr(uint64_t va) noexcept {
+        if (const void* p = translate_ptr(va, 1)) {
+            return static_cast<const char*>(p);
+        }
+        return nullptr;
+    }
+
+    bool read_mem(uint64_t va, size_t sz, uint64_t& out) noexcept {
+        if (sz == 0 || sz > 8) return false;
+        if (const void* p = translate_ptr(va, sz)) {
             out = 0;
-            std::memcpy(&out, mem_base + (addr - base_va), sz);
+            std::memcpy(&out, p, sz);
             return true;
         }
         return false;
-    };
+    }
 
-    auto write_mem = [&](uint64_t addr, size_t sz, uint64_t val) -> bool {
-        if (addr >= stack_base && addr + sz <= stack_base + stack.size()) {
-            std::memcpy(reinterpret_cast<void*>(addr), &val, sz);
+    bool write_mem(uint64_t va, size_t sz, uint64_t val) noexcept {
+        if (sz == 0 || sz > 8) return false;
+        if (void* p = translate_ptr(va, sz)) {
+            if (p >= image && p < image + image_size) {
+                // Permite escrita em .data/.got dentro da imagem carregada.
+            }
+            std::memcpy(p, &val, sz);
             return true;
         }
+        return false;
+    }
+
+    uint64_t guest_alloc(size_t bytes) noexcept {
+        const size_t aligned = (bytes + 15) & ~size_t(15);
+        if (heap_bump + aligned > heap.size()) return 0;
+        const uint64_t addr = kHeapBaseVa + heap_bump;
+        heap_bump += aligned;
+        return addr;
+    }
+
+    template <typename FnPtr>
+    FnPtr sysv_proc(void* raw) noexcept {
+        return reinterpret_cast<FnPtr>(reinterpret_cast<uintptr_t>(raw));
+    }
+
+    void dispatch_extern(const std::string& sym, Arm64CpuState& cpu) noexcept {
+        ++cpu.extern_calls;
+
+        if (sym == "malloc" || sym == "calloc") {
+            const size_t sz = (sym == "calloc") ? static_cast<size_t>(cpu.x[0] * cpu.x[1])
+                                                : static_cast<size_t>(cpu.x[0]);
+            const uint64_t ptr = guest_alloc(sz > 0 ? sz : 16);
+            if (ptr != 0 && sym == "calloc") {
+                if (void* hp = translate_ptr(ptr, sz)) std::memset(hp, 0, sz);
+            }
+            cpu.x[0] = ptr;
+            return;
+        }
+        if (sym == "free") {
+            return;
+        }
+        if (sym == "memcpy" || sym == "__memcpy_chk" || sym == "memmove") {
+            const size_t n = static_cast<size_t>(cpu.x[2]);
+            void* dst = translate_ptr(cpu.x[0], n);
+            const void* src = translate_ptr(cpu.x[1], n);
+            if (dst && src && n > 0) std::memmove(dst, src, n);
+            return;
+        }
+        if (sym == "memset") {
+            const size_t n = static_cast<size_t>(cpu.x[2]);
+            void* dst = translate_ptr(cpu.x[0], n);
+            if (dst && n > 0) std::memset(dst, static_cast<int>(cpu.x[1]), n);
+            return;
+        }
+        if (sym == "strlen") {
+            const char* s = translate_cstr(cpu.x[0]);
+            cpu.x[0] = s ? std::strlen(s) : 0;
+            return;
+        }
+        if (sym == "strcmp") {
+            const char* a = translate_cstr(cpu.x[0]);
+            const char* b = translate_cstr(cpu.x[1]);
+            cpu.x[0] = (a && b) ? static_cast<uint64_t>(static_cast<int64_t>(std::strcmp(a, b))) : 0;
+            return;
+        }
+        if (sym == "AAssetManager_open") {
+            using Fn = NA_SYSV_ABI void* (*)(void*, const char*, int);
+            if (void* raw = na::assets::resolve_asset_symbol("AAssetManager_open")) {
+                const char* fname = translate_cstr(cpu.x[1]);
+                void* handle = sysv_proc<Fn>(raw)(nullptr, fname, static_cast<int>(cpu.x[2]));
+                if (!handle) {
+                    cpu.x[0] = 0;
+                    return;
+                }
+                const uint64_t tok = ++next_host_handle;
+                host_handles[tok] = handle;
+                cpu.x[0] = tok;
+                return;
+            }
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "AAsset_read") {
+            using Fn = NA_SYSV_ABI int32_t (*)(void*, void*, size_t);
+            auto it = host_handles.find(cpu.x[0]);
+            void* raw = na::assets::resolve_asset_symbol("AAsset_read");
+            const size_t count = static_cast<size_t>(cpu.x[2]);
+            void* dst = translate_ptr(cpu.x[1], count);
+            if (it != host_handles.end() && raw && dst) {
+                const int32_t n = sysv_proc<Fn>(raw)(it->second, dst, count);
+                cpu.x[0] = static_cast<uint64_t>(static_cast<int64_t>(n));
+                return;
+            }
+            cpu.x[0] = static_cast<uint64_t>(-1);
+            return;
+        }
+        if (sym == "AAsset_getLength" || sym == "AAsset_getLength64") {
+            using Fn = NA_SYSV_ABI int64_t (*)(void*);
+            auto it = host_handles.find(cpu.x[0]);
+            void* raw = na::assets::resolve_asset_symbol("AAsset_getLength");
+            if (it != host_handles.end() && raw) {
+                cpu.x[0] = static_cast<uint64_t>(sysv_proc<Fn>(raw)(it->second));
+                return;
+            }
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "AAsset_close") {
+            using Fn = NA_SYSV_ABI void (*)(void*);
+            auto it = host_handles.find(cpu.x[0]);
+            void* raw = na::assets::resolve_asset_symbol("AAsset_close");
+            if (it != host_handles.end() && raw) {
+                sysv_proc<Fn>(raw)(it->second);
+                host_handles.erase(it);
+            }
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glClearColor") {
+            auto f32 = [](uint64_t bits) noexcept {
+                float f = 0.0f;
+                const uint32_t u = static_cast<uint32_t>(bits);
+                std::memcpy(&f, &u, sizeof(f));
+                return f;
+            };
+            na::gles::host_gl_clear_color(f32(cpu.v[0]), f32(cpu.v[1]), f32(cpu.v[2]), f32(cpu.v[3]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glClear") {
+            na::gles::host_gl_clear(static_cast<uint32_t>(cpu.x[0]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glViewport") {
+            na::gles::host_gl_viewport(static_cast<int32_t>(cpu.x[0]), static_cast<int32_t>(cpu.x[1]),
+                                       static_cast<int32_t>(cpu.x[2]), static_cast<int32_t>(cpu.x[3]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glEnable") {
+            na::gles::host_gl_enable(static_cast<uint32_t>(cpu.x[0]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glDisable") {
+            na::gles::host_gl_disable(static_cast<uint32_t>(cpu.x[0]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glBlendFunc") {
+            na::gles::host_gl_blend_func(static_cast<uint32_t>(cpu.x[0]), static_cast<uint32_t>(cpu.x[1]));
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "glGetError") {
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "__android_log_write" || sym == "__android_log_print") {
+            const char* tag = translate_cstr(cpu.x[1]);
+            const char* msg = translate_cstr(cpu.x[2]);
+            std::fprintf(stderr, "[ARM64/AndroidLog/%llu][%s] %s\n",
+                         static_cast<unsigned long long>(cpu.x[0]),
+                         tag ? tag : "?", msg ? msg : "");
+            cpu.x[0] = 0;
+            return;
+        }
+
+        cpu.x[0] = 0;
+    }
+};
+
+uint64_t exec_env(Arm64GuestEnv& env, Arm64CpuState& cpu, size_t max_steps) noexcept {
+    if (!env.image || env.image_size < 4) return 0;
+
+    if (cpu.sp == 0) {
+        cpu.sp = kStackBaseVa + kStackSize - 64;
+    }
+    const uint64_t sentinel_lr = env.base_va + env.image_size;
+    if (cpu.x[30] == 0) {
+        cpu.x[30] = sentinel_lr;
+    }
+    const uint64_t tramp_end = kTrampolineBaseVa + static_cast<uint64_t>(env.trampolines.size()) * 4ULL;
+
+    auto valid_pc = [&](uint64_t va) -> bool {
+        if (va >= env.base_va && va + 4 <= env.base_va + env.image_size) return true;
+        if (va >= kTrampolineBaseVa && va + 4 <= tramp_end) return true;
         return false;
     };
 
     size_t steps = 0;
-    while (cpu.pc >= base_va && cpu.pc + 4 <= base_va + mem_size && steps < max_steps) {
+    while (steps < max_steps) {
+        if (cpu.pc >= kTrampolineBaseVa && cpu.pc < tramp_end) {
+            const size_t idx = static_cast<size_t>((cpu.pc - kTrampolineBaseVa) / 4ULL);
+            env.dispatch_extern(env.trampolines[idx], cpu);
+            if (cpu.x[30] == sentinel_lr) {
+                break;
+            }
+            cpu.pc = cpu.x[30];
+            continue;
+        }
+        if (cpu.pc < env.base_va || cpu.pc + 4 > env.base_va + env.image_size) {
+            break;
+        }
+
         ++steps;
         uint32_t word = 0;
-        std::memcpy(&word, mem_base + (cpu.pc - base_va), 4);
+        std::memcpy(&word, env.image + (cpu.pc - env.base_va), 4);
         const DecodedInsn d = decode_insn(word);
         uint64_t next_pc = cpu.pc + 4;
 
@@ -162,7 +407,7 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             break;
         case Arm64InsnKind::Ret: {
             const uint64_t lr = read_reg64(d.rn);
-            if (lr == sentinel_lr || lr < base_va || lr + 4 > base_va + mem_size) {
+            if (lr == sentinel_lr || !valid_pc(lr)) {
                 cpu.steps_executed = static_cast<uint32_t>(steps);
                 return cpu.x[0];
             }
@@ -174,7 +419,7 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             if (d.is_link) {
                 cpu.x[30] = next_pc;
             }
-            if (target >= base_va && target + 4 <= base_va + mem_size) {
+            if (valid_pc(target)) {
                 next_pc = target;
             }
             break;
@@ -220,18 +465,29 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             break;
         }
         case Arm64InsnKind::AddReg: {
-            const uint64_t rhs = apply_shift(read_reg(d.rm), d.shift_kind, d.shift, d.is_64bit);
-            const uint64_t res = read_reg(d.rn) + rhs;
+            const uint64_t a = (d.is_extended_reg && d.rn == 31) ? cpu.sp : read_reg(d.rn);
+            const uint64_t rhs = d.is_extended_reg
+                                     ? apply_extend(read_reg64(d.rm), d.extend_option, d.shift, d.is_64bit)
+                                     : apply_shift(read_reg(d.rm), d.shift_kind, d.shift, d.is_64bit);
+            const uint64_t res = a + rhs;
             if (d.set_flags) update_zn(res);
-            if (!(d.set_flags && d.rd == 31)) write_reg(d.rd, res);
+            if (!(d.set_flags && d.rd == 31)) {
+                if (d.is_extended_reg && d.rd == 31) cpu.sp = res;
+                else write_reg(d.rd, res);
+            }
             break;
         }
         case Arm64InsnKind::SubReg: {
-            const uint64_t a = read_reg(d.rn);
-            const uint64_t b = apply_shift(read_reg(d.rm), d.shift_kind, d.shift, d.is_64bit);
+            const uint64_t a = (d.is_extended_reg && d.rn == 31) ? cpu.sp : read_reg(d.rn);
+            const uint64_t b = d.is_extended_reg
+                                   ? apply_extend(read_reg64(d.rm), d.extend_option, d.shift, d.is_64bit)
+                                   : apply_shift(read_reg(d.rm), d.shift_kind, d.shift, d.is_64bit);
             const uint64_t res = a - b;
             if (d.set_flags) update_sub_flags(a, b, res);
-            if (!(d.set_flags && d.rd == 31)) write_reg(d.rd, res);
+            if (!(d.set_flags && d.rd == 31)) {
+                if (d.is_extended_reg && d.rd == 31) cpu.sp = res;
+                else write_reg(d.rd, res);
+            }
             break;
         }
         case Arm64InsnKind::LogicalReg: {
@@ -350,15 +606,15 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             const size_t elem_sz = d.mem_bytes;
             if (d.is_load) {
                 uint64_t v1 = 0, v2 = 0;
-                if (read_mem(addr, elem_sz, v1) && read_mem(addr + elem_sz, elem_sz, v2)) {
+                if (env.read_mem(addr, elem_sz, v1) && env.read_mem(addr + elem_sz, elem_sz, v2)) {
                     write_reg(d.rd, v1);
                     write_reg(d.rt2, v2);
                 }
             } else {
                 const uint64_t v1 = read_reg(d.rd);
                 const uint64_t v2 = read_reg(d.rt2);
-                (void)write_mem(addr, elem_sz, v1);
-                (void)write_mem(addr + elem_sz, elem_sz, v2);
+                (void)env.write_mem(addr, elem_sz, v1);
+                (void)env.write_mem(addr + elem_sz, elem_sz, v2);
             }
             if (d.pair_mode != PairAddrMode::SignedOffset) {
                 const uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + d.imm);
@@ -375,9 +631,9 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             const size_t sz = d.mem_bytes;
             if (d.is_load) {
                 uint64_t v = 0;
-                if (read_mem(addr, sz, v)) write_reg(d.rd, v);
+                if (env.read_mem(addr, sz, v)) write_reg(d.rd, v);
             } else {
-                (void)write_mem(addr, sz, read_reg(d.rd));
+                (void)env.write_mem(addr, sz, read_reg(d.rd));
             }
             if (d.pair_mode != PairAddrMode::SignedOffset) {
                 const uint64_t wb = static_cast<uint64_t>(static_cast<int64_t>(base) + d.imm);
@@ -386,9 +642,26 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
             }
             break;
         }
+        case Arm64InsnKind::SimdOrFp: {
+            if (d.fp_op == Arm64FpOp::FmovFromGpr) {
+                cpu.v[d.rd] = read_reg(d.rn);
+            } else if (d.fp_op == Arm64FpOp::FmovToGpr) {
+                write_reg(d.rd, cpu.v[d.rn]);
+            } else if (d.fp_op == Arm64FpOp::FpLoad) {
+                const uint64_t base = d.rn == 31 ? cpu.sp : read_reg64(d.rn);
+                const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(base) + d.imm);
+                uint64_t v = 0;
+                if (env.read_mem(addr, d.mem_bytes, v)) cpu.v[d.rd] = v;
+            } else if (d.fp_op == Arm64FpOp::FpStore) {
+                const uint64_t base = d.rn == 31 ? cpu.sp : read_reg64(d.rn);
+                const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(base) + d.imm);
+                (void)env.write_mem(addr, d.mem_bytes, cpu.v[d.rd]);
+            }
+            break;
+        }
         case Arm64InsnKind::Branch: {
             const int64_t target = static_cast<int64_t>(cpu.pc) + d.imm;
-            if (target < static_cast<int64_t>(base_va)) {
+            if (target < static_cast<int64_t>(env.base_va)) {
                 cpu.steps_executed = static_cast<uint32_t>(steps);
                 return cpu.x[0];
             }
@@ -397,10 +670,10 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
         }
         case Arm64InsnKind::BranchLink: {
             const int64_t target = static_cast<int64_t>(cpu.pc) + d.imm;
-            if (target >= static_cast<int64_t>(base_va) &&
-                static_cast<uint64_t>(target) + 4 <= base_va + mem_size) {
+            const uint64_t u_target = static_cast<uint64_t>(target);
+            if (target >= 0 && valid_pc(u_target)) {
                 cpu.x[30] = next_pc;
-                next_pc = static_cast<uint64_t>(target);
+                next_pc = u_target;
             }
             break;
         }
@@ -410,7 +683,7 @@ uint64_t exec_range(const uint8_t* mem_base, size_t mem_size, uint64_t base_va,
                                    : eval_cond(d.cond, cpu);
             if (taken) {
                 const int64_t target = static_cast<int64_t>(cpu.pc) + d.imm;
-                if (target >= static_cast<int64_t>(base_va)) next_pc = static_cast<uint64_t>(target);
+                if (target >= static_cast<int64_t>(env.base_va)) next_pc = static_cast<uint64_t>(target);
             }
             break;
         }
@@ -541,8 +814,14 @@ DecodedInsn decode_insn(uint32_t w) noexcept {
     if ((w & 0x1F200000) == 0x0B000000 || (w & 0x1F200000) == 0x0B200000) {
         const bool is_sub = ((w >> 30) & 1) != 0;
         d.set_flags = ((w >> 29) & 1) != 0;
-        d.shift_kind = static_cast<ShiftKind>((w >> 22) & 0x3);
-        d.shift = static_cast<uint8_t>((w >> 10) & 0x3F);
+        d.is_extended_reg = ((w >> 21) & 1) != 0;
+        if (d.is_extended_reg) {
+            d.extend_option = static_cast<uint8_t>((w >> 13) & 0x7);
+            d.shift = static_cast<uint8_t>((w >> 10) & 0x7);
+        } else {
+            d.shift_kind = static_cast<ShiftKind>((w >> 22) & 0x3);
+            d.shift = static_cast<uint8_t>((w >> 10) & 0x3F);
+        }
         d.kind = is_sub ? Arm64InsnKind::SubReg : Arm64InsnKind::AddReg;
         return d;
     }
@@ -597,16 +876,20 @@ DecodedInsn decode_insn(uint32_t w) noexcept {
     }
 
     if ((w & 0x3B000000) == 0x39000000) {
-        if (((w >> 26) & 1) != 0) {
+        const uint32_t size = (w >> 30) & 0x3;
+        const bool is_fp = ((w >> 26) & 1) != 0;
+        d.is_load = ((w >> 22) & 1) != 0;
+        d.mem_bytes = static_cast<uint8_t>(1u << size);
+        d.imm = static_cast<int64_t>(((w >> 10) & 0xFFF) << size);
+        if (is_fp) {
             d.kind = Arm64InsnKind::SimdOrFp;
+            if (size == 2 || size == 3) {
+                d.fp_op = d.is_load ? Arm64FpOp::FpLoad : Arm64FpOp::FpStore;
+            }
             return d;
         }
         d.kind = Arm64InsnKind::LoadStoreImm;
-        const uint32_t size = (w >> 30) & 0x3;
-        d.is_load = ((w >> 22) & 1) != 0;
         d.is_64bit = (size == 3);
-        d.mem_bytes = static_cast<uint8_t>(1u << size);
-        d.imm = static_cast<int64_t>(((w >> 10) & 0xFFF) << size);
         return d;
     }
     if ((w & 0x3B200000) == 0x38000000) {
@@ -629,6 +912,17 @@ DecodedInsn decode_insn(uint32_t w) noexcept {
     if ((w & 0x3B000000) == 0x18000000) {
         d.kind = Arm64InsnKind::LoadStoreImm;
         d.is_load = true;
+        return d;
+    }
+
+    // FMOV GPR <-> scalar S/D
+    if ((w & 0x7FFFFC00) == 0x1E260000 || (w & 0x7FFFFC00) == 0x1E270000) {
+        d.kind = Arm64InsnKind::SimdOrFp;
+        const uint32_t rmode = (w >> 19) & 0x3;
+        const uint32_t opcode = (w >> 16) & 0x7;
+        d.is_64bit = ((w >> 22) & 0x3) == 1;
+        if (rmode == 0 && opcode == 7) d.fp_op = Arm64FpOp::FmovFromGpr;
+        else if (rmode == 0 && opcode == 6) d.fp_op = Arm64FpOp::FmovToGpr;
         return d;
     }
 
@@ -686,9 +980,11 @@ Arm64CodeStats analyze_code_bytes(const uint8_t* bytes, size_t len) noexcept {
 uint64_t execute_snippet(const uint32_t* words, size_t count, Arm64CpuState& cpu,
                          size_t max_steps) noexcept {
     if (!words || count == 0) return 0;
-    const uint64_t base_va = 0x100000ULL;
-    if (cpu.pc < base_va) cpu.pc += base_va;
-    return exec_range(reinterpret_cast<const uint8_t*>(words), count * 4, base_va, cpu, max_steps);
+    std::vector<uint8_t> code_buf(count * 4);
+    std::memcpy(code_buf.data(), words, count * 4);
+    Arm64GuestEnv env(code_buf.data(), code_buf.size(), 0x100000ULL);
+    if (cpu.pc < 0x100000ULL) cpu.pc += 0x100000ULL;
+    return exec_env(env, cpu, max_steps);
 }
 
 } // namespace na::arm64
@@ -802,7 +1098,7 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
         return out;
     }
 
-    const uint64_t base_va = 0x400000ULL;
+    const uint64_t base_va = na::arm64::kImageBaseVa;
     const size_t image_size = static_cast<size_t>(max_vaddr - min_vaddr);
     std::vector<uint8_t> image(image_size, 0);
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
@@ -822,6 +1118,7 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
 
     uint64_t symtab_va = 0, strtab_va = 0, strtab_sz = 0, syment = sizeof(Elf64Sym);
     uint64_t rela_va = 0, rela_sz = 0, rela_ent = sizeof(Elf64Rela);
+    uint64_t jmprel_va = 0, pltrel_sz = 0;
     if (dyn_vaddr >= min_vaddr && dyn_vaddr + dyn_size <= max_vaddr) {
         const auto* dyn = reinterpret_cast<const Elf64Dyn*>(image.data() + (dyn_vaddr - min_vaddr));
         const size_t cnt = dyn_size / sizeof(Elf64Dyn);
@@ -834,23 +1131,54 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
             case DynTag::Rela: rela_va = dyn[i].d_val; break;
             case DynTag::RelaSz: rela_sz = dyn[i].d_val; break;
             case DynTag::RelaEnt: rela_ent = dyn[i].d_val; break;
+            case DynTag::JmpRel: jmprel_va = dyn[i].d_val; break;
+            case DynTag::PltRelSz: pltrel_sz = dyn[i].d_val; break;
             default: break;
             }
         }
     }
 
-    if (rela_va >= min_vaddr && rela_va + rela_sz <= max_vaddr && rela_ent >= sizeof(Elf64Rela)) {
-        const size_t rcnt = rela_sz / rela_ent;
+    na::arm64::Arm64GuestEnv env(image.data(), image.size(), base_va);
+
+    auto sym_name_at = [&](uint32_t sym_idx) -> std::string_view {
+        if (symtab_va < min_vaddr || strtab_va < min_vaddr || syment < sizeof(Elf64Sym)) return {};
+        const size_t sym_max = (strtab_va > symtab_va) ? ((strtab_va - symtab_va) / syment) : 0;
+        if (sym_idx >= sym_max) return {};
+        const auto* s = reinterpret_cast<const Elf64Sym*>(
+            image.data() + (symtab_va - min_vaddr) + static_cast<size_t>(sym_idx) * syment);
+        if (s->st_name >= strtab_sz) return {};
+        const auto* strtab = reinterpret_cast<const char*>(image.data() + (strtab_va - min_vaddr));
+        return std::string_view(strtab + s->st_name);
+    };
+
+    auto apply_rela_table = [&](uint64_t tab_va, uint64_t tab_sz) {
+        if (tab_va < min_vaddr || tab_va + tab_sz > max_vaddr || rela_ent < sizeof(Elf64Rela)) return;
+        const size_t rcnt = tab_sz / rela_ent;
         for (size_t i = 0; i < rcnt; ++i) {
             const auto* r = reinterpret_cast<const Elf64Rela*>(
-                image.data() + (rela_va - min_vaddr) + i * rela_ent);
-            const uint32_t rtype = static_cast<uint32_t>(r->r_info & 0xFFFFFFFF);
-            if (rtype == 1027 && r->r_offset >= min_vaddr && r->r_offset + 8 <= max_vaddr) {
+                image.data() + (tab_va - min_vaddr) + i * rela_ent);
+            if (r->r_offset < min_vaddr || r->r_offset + 8 > max_vaddr) continue;
+            const uint32_t rtype = elf64_r_type(r->r_info);
+            const auto kind = classify_reloc(ElfMachine::Aarch64, rtype);
+            if (kind == UnifiedRelocKind::Relative) {
                 const uint64_t val = base_va + static_cast<uint64_t>(r->r_addend);
                 std::memcpy(image.data() + (r->r_offset - min_vaddr), &val, 8);
+            } else if (kind == UnifiedRelocKind::SymbolSlot || kind == UnifiedRelocKind::SymbolAbs64) {
+                const uint32_t sidx = elf64_r_sym(r->r_info);
+                const std::string_view sname = sym_name_at(sidx);
+                if (!sname.empty()) {
+                    const uint64_t tramp_va =
+                        na::arm64::kTrampolineBaseVa +
+                        static_cast<uint64_t>(env.trampolines.size()) * 4ULL;
+                    env.trampolines.emplace_back(sname);
+                    std::memcpy(image.data() + (r->r_offset - min_vaddr), &tramp_va, 8);
+                }
             }
         }
-    }
+    };
+
+    apply_rela_table(rela_va, rela_sz);
+    apply_rela_table(jmprel_va, pltrel_sz);
 
     uint64_t target_va = 0;
     if (symtab_va >= min_vaddr && strtab_va >= min_vaddr && syment >= sizeof(Elf64Sym)) {
@@ -878,8 +1206,9 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
     cpu.x[0] = arg0;
     cpu.x[1] = arg1;
     cpu.pc = target_va;
-    out.return_value = na::arm64::exec_range(image.data(), image.size(), base_va, cpu, 16384);
+    out.return_value = na::arm64::exec_env(env, cpu, 32768);
     out.steps_executed = cpu.steps_executed;
+    out.extern_calls = cpu.extern_calls;
     out.end_pc = cpu.pc;
     return out;
 }
