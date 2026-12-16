@@ -43,7 +43,7 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         {
             return HostCallOutcome::Handled(v);
         }
-        if let HostCallOutcome::Handled(v) = self.context.handle_invoke(class_desc, method_name) {
+        if let HostCallOutcome::Handled(v) = self.context.handle_invoke(class_desc, method_name, args) {
             return HostCallOutcome::Handled(v);
         }
         if let HostCallOutcome::Handled(v) = self.jdk.handle_invoke(class_desc, method_name, args) {
@@ -97,9 +97,119 @@ pub struct ActivityLaunchReport {
     pub loaded_elf_modules: Vec<u32>,
     pub resolved_jni_exports: Vec<String>,
     pub gl_surface_requested: bool,
+    pub has_gl_renderer: bool,
+    pub gl_draw_calls: u32,
     pub unhandled_calls: Vec<String>,
     pub recent_calls: Vec<String>,
     pub error: Option<String>,
+}
+
+/// Sessão ativa da Mini VM Dalvik mantendo estado entre `onCreate` e callbacks gráficos `GLSurfaceView`.
+pub struct DalvikSession {
+    dex: DexFile,
+    vm: DalvikVm,
+    bridge: AndroidFrameworkBridge,
+    trace: VmExecutionTrace,
+}
+
+impl DalvikSession {
+    pub fn has_gl_renderer(&self) -> bool {
+        self.bridge.context.gl_renderer.is_some()
+    }
+
+    pub fn gl_draw_calls(&self) -> u32 {
+        self.bridge.context.gl_draw_calls
+    }
+
+    pub fn loaded_elf_modules(&self) -> &[u32] {
+        &self.bridge.framework.loaded_elf_modules
+    }
+
+    /// Dispara `GLSurfaceView.Renderer.onSurfaceCreated` e `onSurfaceChanged` na instância capturada.
+    pub fn step_gl_surface_created(&mut self, width: i32, height: i32) -> Result<usize, String> {
+        let Some(renderer) = self.bridge.context.gl_renderer.clone() else {
+            return Ok(0);
+        };
+        let DalvikValue::Object { class_name, .. } = &renderer else {
+            return Ok(0);
+        };
+        let gl10 = DalvikValue::Object {
+            id: 2050,
+            class_name: "Ljavax/microedition/khronos/opengles/GL10;".into(),
+        };
+        let cfg = DalvikValue::Object {
+            id: 2042,
+            class_name: "Ljavax/microedition/khronos/egl/EGLConfig;".into(),
+        };
+        let before = self.trace.instructions_executed;
+        if let Ok((_, m)) = self.dex.find_method_in_class_with_proto(
+            class_name,
+            "onSurfaceCreated",
+            None,
+        ) {
+            self.vm
+                .execute_method(
+                    &self.dex,
+                    &m,
+                    &[renderer.clone(), gl10.clone(), cfg],
+                    &mut self.bridge,
+                    &mut self.trace,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Ok((_, m)) = self.dex.find_method_in_class_with_proto(
+            class_name,
+            "onSurfaceChanged",
+            None,
+        ) {
+            self.vm
+                .execute_method(
+                    &self.dex,
+                    &m,
+                    &[
+                        renderer,
+                        gl10,
+                        DalvikValue::Int(width),
+                        DalvikValue::Int(height),
+                    ],
+                    &mut self.bridge,
+                    &mut self.trace,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    /// Dispara um frame de `GLSurfaceView.Renderer.onDrawFrame(gl10)`.
+    pub fn step_gl_draw_frame(&mut self) -> Result<usize, String> {
+        let Some(renderer) = self.bridge.context.gl_renderer.clone() else {
+            return Ok(0);
+        };
+        let DalvikValue::Object { class_name, .. } = &renderer else {
+            return Ok(0);
+        };
+        let gl10 = DalvikValue::Object {
+            id: 2050,
+            class_name: "Ljavax/microedition/khronos/opengles/GL10;".into(),
+        };
+        let before = self.trace.instructions_executed;
+        self.vm.max_steps = self.trace.instructions_executed.saturating_add(10_000);
+        if let Ok((_, m)) = self
+            .dex
+            .find_method_in_class_with_proto(class_name, "onDrawFrame", None)
+        {
+            self.vm
+                .execute_method(
+                    &self.dex,
+                    &m,
+                    &[renderer, gl10],
+                    &mut self.bridge,
+                    &mut self.trace,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
 }
 
 /// Tenta instanciar `main_activity` e executar `onCreate(null)` nos `DexFile` fornecidos.
@@ -133,6 +243,17 @@ pub fn run_activity_on_create_with_context(
     native_libs: BTreeMap<String, Vec<u8>>,
     app_meta: AppContextMeta,
 ) -> ActivityLaunchReport {
+    let (_, report) = start_dalvik_session(dex_files, main_activity, native_libs, app_meta);
+    report
+}
+
+/// Inicia uma sessão Dalvik ativa e retorna o estado vivo (para `GLSurfaceView`) junto ao relatório inicial.
+pub fn start_dalvik_session(
+    dex_files: &[DexFile],
+    main_activity: &str,
+    native_libs: BTreeMap<String, Vec<u8>>,
+    app_meta: AppContextMeta,
+) -> (Option<DalvikSession>, ActivityLaunchReport) {
     let mut report = ActivityLaunchReport {
         main_activity: main_activity.to_string(),
         ..Default::default()
@@ -186,19 +307,28 @@ pub fn run_activity_on_create_with_context(
         }
 
         report.instructions_executed = trace.instructions_executed;
-        report.logs = bridge.framework.logs;
-        report.ui_elements = bridge.framework.ui_elements;
-        report.loaded_libraries = bridge.framework.loaded_libraries;
-        report.loaded_elf_modules = bridge.framework.loaded_elf_modules;
-        report.resolved_jni_exports = bridge.framework.resolved_jni_exports;
+        report.logs = bridge.framework.logs.clone();
+        report.ui_elements = bridge.framework.ui_elements.clone();
+        report.loaded_libraries = bridge.framework.loaded_libraries.clone();
+        report.loaded_elf_modules = bridge.framework.loaded_elf_modules.clone();
+        report.resolved_jni_exports = bridge.framework.resolved_jni_exports.clone();
         report.gl_surface_requested = bridge.context.gl_surface_requested;
-        report.unhandled_calls = trace.unhandled_calls;
-        report.recent_calls = trace.recent_calls;
-        return report;
+        report.has_gl_renderer = bridge.context.gl_renderer.is_some();
+        report.gl_draw_calls = bridge.context.gl_draw_calls;
+        report.unhandled_calls = trace.unhandled_calls.clone();
+        report.recent_calls = trace.recent_calls.clone();
+
+        let session = DalvikSession {
+            dex: dex.clone(),
+            vm,
+            bridge,
+            trace,
+        };
+        return (Some(session), report);
     }
 
     report.error = Some(format!(
         "classe `{main_activity}` não encontrada nos classes*.dex"
     ));
-    report
+    (None, report)
 }

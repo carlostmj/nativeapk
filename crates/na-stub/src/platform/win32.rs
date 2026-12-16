@@ -5,7 +5,10 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use na_packager::StubManifest;
-use na_runtime::{gl_attach_window, gl_detach_window, gl_render_frame};
+use na_runtime::{
+    gl_attach_window, gl_begin_frame, gl_detach_window, gl_end_frame, gl_render_frame,
+    DalvikSession,
+};
 
 use crate::mode::StubRenderMode;
 
@@ -219,6 +222,7 @@ pub fn show_app_window(
     manifest: &StubManifest,
     vm_summary: &str,
     render_mode: StubRenderMode,
+    mut session: Option<DalvikSession>,
 ) -> Result<(), String> {
     unsafe {
         let hinstance = GetModuleHandleW(null());
@@ -288,6 +292,20 @@ pub fn show_app_window(
 
         let mut msg: MSG = zeroed();
         if gl_attached {
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let mut app_drives_gl = false;
+            if let Some(ref mut sess) = session {
+                if sess.has_gl_renderer() {
+                    gl_begin_frame(client.right - client.left, client.bottom - client.top);
+                    let _ = sess.step_gl_surface_created(
+                        client.right - client.left,
+                        client.bottom - client.top,
+                    );
+                    app_drives_gl = sess.gl_draw_calls() > 0;
+                }
+            }
+
             let mut phase = 0.0f32;
             'gl_loop: loop {
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -297,9 +315,18 @@ pub fn show_app_window(
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                let mut client: RECT = zeroed();
                 GetClientRect(hwnd, &mut client);
-                gl_render_frame(client.right - client.left, client.bottom - client.top, phase);
+                let w = client.right - client.left;
+                let h = client.bottom - client.top;
+                if app_drives_gl {
+                    if let Some(ref mut sess) = session {
+                        gl_begin_frame(w, h);
+                        let _ = sess.step_gl_draw_frame();
+                        gl_end_frame();
+                    }
+                } else {
+                    gl_render_frame(w, h, phase);
+                }
                 phase += 0.035;
                 Sleep(16);
             }

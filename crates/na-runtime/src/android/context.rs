@@ -26,6 +26,8 @@ pub enum ContextClass {
     InstallSourceInfo,
     EglContext,
     Egl10,
+    Gl10,
+    Gles20,
     Unknown,
 }
 
@@ -56,6 +58,9 @@ impl ContextClass {
             "Landroid/content/pm/InstallSourceInfo;" => Self::InstallSourceInfo,
             "Ljavax/microedition/khronos/egl/EGLContext;" => Self::EglContext,
             "Ljavax/microedition/khronos/egl/EGL10;" => Self::Egl10,
+            "Ljavax/microedition/khronos/opengles/GL10;"
+            | "Ljavax/microedition/khronos/opengles/GL11;" => Self::Gl10,
+            "Landroid/opengl/GLES20;" | "Landroid/opengl/GLES30;" => Self::Gles20,
             _ => Self::Unknown,
         }
     }
@@ -82,11 +87,18 @@ impl Default for AppContextMeta {
 pub struct ContextState {
     pub meta: AppContextMeta,
     pub gl_surface_requested: bool,
+    pub gl_renderer: Option<DalvikValue>,
+    pub gl_draw_calls: u32,
     pub started_intents: Vec<String>,
 }
 
 impl ContextState {
-    pub fn handle_invoke(&mut self, class_desc: &str, method_name: &str) -> HostCallOutcome {
+    pub fn handle_invoke(
+        &mut self,
+        class_desc: &str,
+        method_name: &str,
+        args: &[DalvikValue],
+    ) -> HostCallOutcome {
         match ContextClass::from_descriptor(class_desc) {
             ContextClass::Context => self.handle_context(method_name),
             ContextClass::PackageManager => self.handle_package_manager(method_name),
@@ -119,6 +131,11 @@ impl ContextState {
             }
             ContextClass::GLSurfaceView => {
                 self.gl_surface_requested = true;
+                if method_name == "setRenderer" {
+                    if let Some(renderer) = args.get(1) {
+                        self.gl_renderer = Some(renderer.clone());
+                    }
+                }
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
             ContextClass::AudioManager => HostCallOutcome::Handled(DalvikValue::Int(0)),
@@ -147,6 +164,7 @@ impl ContextState {
                 _ => HostCallOutcome::Handled(DalvikValue::Void),
             },
             ContextClass::Egl10 => self.handle_egl10(method_name),
+            ContextClass::Gl10 | ContextClass::Gles20 => self.handle_gl_es(method_name, args),
             ContextClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
@@ -223,6 +241,47 @@ impl ContextState {
                 HostCallOutcome::Handled(DalvikValue::Int(1))
             }
             _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
+        }
+    }
+
+    fn handle_gl_es(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        self.gl_draw_calls += 1;
+        // GL10 métodos de instância têm `this` em args[0], GLES20 estáticos começam em args[0].
+        let off = usize::from(matches!(
+            args.first(),
+            Some(DalvikValue::Object { class_name, .. }) if class_name.contains("GL10")
+        ));
+        match method_name {
+            "glGetString" => {
+                let pname = args.get(off).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                let s = match pname {
+                    0x1F00 => "NativeAPK WGL",
+                    0x1F01 => "NativeAPK OpenGL Hardware Bridge",
+                    0x1F02 => "OpenGL ES 3.0 NativeAPK",
+                    _ => "GL_OES_texture_npot GL_EXT_framebuffer_object",
+                };
+                HostCallOutcome::Handled(DalvikValue::String(s.into()))
+            }
+            "glClearColor" => {
+                let f = |i: usize| match args.get(off + i) {
+                    Some(DalvikValue::Float(v)) => *v,
+                    _ => 0.0,
+                };
+                crate::ffi::gl_clear_color(f(0), f(1), f(2), f(3));
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glClear" => {
+                let mask = args.get(off).map(DalvikValue::as_int).unwrap_or(0) as u32;
+                crate::ffi::gl_clear(mask);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glViewport" => {
+                let i = |idx: usize| args.get(off + idx).map(DalvikValue::as_int).unwrap_or(0);
+                crate::ffi::gl_viewport(i(0), i(1), i(2), i(3));
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "glGetError" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+            _ => HostCallOutcome::Handled(DalvikValue::Void),
         }
     }
 }

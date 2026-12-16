@@ -5,6 +5,7 @@ pub mod win32;
 pub mod linux;
 
 use na_packager::StubManifest;
+use na_runtime::DalvikSession;
 
 use crate::mode::StubRenderMode;
 
@@ -12,14 +13,15 @@ pub fn present_app(
     manifest: &StubManifest,
     vm_summary: &str,
     render_mode: StubRenderMode,
+    session: Option<DalvikSession>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        win32::show_app_window(manifest, vm_summary, render_mode)
+        win32::show_app_window(manifest, vm_summary, render_mode, session)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = render_mode;
+        let _ = (render_mode, session);
         linux::show_app_summary(manifest, vm_summary)
     }
 }

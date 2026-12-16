@@ -16,8 +16,8 @@ use na_apk::{
 use na_dex::DexFile;
 use na_packager::{read_embedded_payload, StubManifest};
 use na_runtime::{
-    clear_native_assets, native_asset_count, register_native_asset,
-    run_activity_on_create_with_context, ActivityLaunchReport, AppContextMeta, RenderedUiElement,
+    clear_native_assets, native_asset_count, register_native_asset, start_dalvik_session,
+    ActivityLaunchReport, AppContextMeta, DalvikSession, RenderedUiElement,
 };
 
 use mode::{StubAction, StubLaunchPlan, StubRenderMode, StubSource};
@@ -26,6 +26,7 @@ pub struct StubPresentation {
     pub manifest: StubManifest,
     pub vm_summary: String,
     pub gl_surface_requested: bool,
+    pub session: Option<DalvikSession>,
 }
 
 fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, String> {
@@ -45,11 +46,13 @@ fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, St
         }
     };
 
-    let (vm_summary, gl_surface_requested) = execute_vm_pipeline(&manifest, &apk_bytes);
+    let (vm_summary, gl_surface_requested, session) =
+        execute_vm_pipeline(&manifest, &apk_bytes);
     Ok(Some(StubPresentation {
         manifest,
         vm_summary,
         gl_surface_requested,
+        session,
     }))
 }
 
@@ -66,7 +69,10 @@ fn read_embedded_bytes(
     Ok(buf)
 }
 
-fn execute_vm_pipeline(manifest: &StubManifest, apk_bytes: &[u8]) -> (String, bool) {
+fn execute_vm_pipeline(
+    manifest: &StubManifest,
+    apk_bytes: &[u8],
+) -> (String, bool, Option<DalvikSession>) {
     clear_native_assets();
     if let Ok(assets) = read_apk_assets_from_bytes(apk_bytes) {
         for (rel, data) in assets {
@@ -92,6 +98,7 @@ fn execute_vm_pipeline(manifest: &StubManifest, apk_bytes: &[u8]) -> (String, bo
         return (
             "Dalvik VM (Etapa 2): nenhum bytecode DEX executável encontrado.".into(),
             false,
+            None,
         );
     }
 
@@ -100,10 +107,10 @@ fn execute_vm_pipeline(manifest: &StubManifest, apk_bytes: &[u8]) -> (String, bo
         version_name: manifest.version_name.clone(),
         version_code: 1,
     };
-    let report =
-        run_activity_on_create_with_context(&dexes, &manifest.main_activity, native_libs, meta);
+    let (session, report) =
+        start_dalvik_session(&dexes, &manifest.main_activity, native_libs, meta);
     let gl_req = report.gl_surface_requested;
-    (format_vm_report(&report), gl_req)
+    (format_vm_report(&report), gl_req, session)
 }
 
 fn format_vm_report(report: &ActivityLaunchReport) -> String {
@@ -189,8 +196,12 @@ fn main() {
             );
         }
         StubAction::ShowWindow => {
-            if let Err(err) = platform::present_app(&pres.manifest, &pres.vm_summary, effective_render)
-            {
+            if let Err(err) = platform::present_app(
+                &pres.manifest,
+                &pres.vm_summary,
+                effective_render,
+                pres.session,
+            ) {
                 platform::attach_parent_console();
                 eprintln!("na-stub erro gráfico: {err}");
                 process::exit(1);

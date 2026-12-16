@@ -424,4 +424,55 @@ void detach_window_surface() noexcept {
 #endif
 }
 
+void begin_surface_frame(int32_t width, int32_t height) noexcept {
+#if defined(_WIN32)
+    if (!g_surface.hrc || !g_surface.hdc) return;
+    wglMakeCurrent(g_surface.hdc, g_surface.hrc);
+    const int32_t w = width > 1 ? width : 1;
+    const int32_t h = height > 1 ? height : 1;
+    glViewport(0, 0, w, h);
+#else
+    (void)width;
+    (void)height;
+#endif
+}
+
+void end_surface_frame() noexcept {
+#if defined(_WIN32)
+    if (g_surface.hdc) {
+        SwapBuffers(g_surface.hdc);
+    }
+#endif
+}
+
+void host_gl_clear_color(float r, float g, float b, float a) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glClearColor(r, g, b, a);
+    }
+#else
+    (void)r; (void)g; (void)b; (void)a;
+#endif
+}
+
+void host_gl_clear(uint32_t mask) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glClear(mask);
+    }
+#else
+    (void)mask;
+#endif
+}
+
+void host_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept {
+#if defined(_WIN32)
+    if (g_surface.hrc) {
+        glViewport(x, y, w, h);
+    }
+#else
+    (void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
 } // namespace na::gles

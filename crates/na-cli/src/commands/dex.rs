@@ -6,8 +6,8 @@ use na_apk::{
 };
 use na_dex::DexFile;
 use na_runtime::{
-    clear_native_assets, native_asset_count, register_native_asset,
-    run_activity_on_create_with_context, AppContextMeta, RenderedUiElement,
+    clear_native_assets, native_asset_count, register_native_asset, start_dalvik_session,
+    AppContextMeta, RenderedUiElement,
 };
 
 pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
@@ -79,18 +79,19 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                     .unwrap_or_else(|| "1.0.0".into()),
                 version_code: meta.manifest.version_code.unwrap_or(1) as i32,
             };
-            let report = run_activity_on_create_with_context(
+            let (mut session_opt, report) = start_dalvik_session(
                 &parsed_dexes,
                 main_act,
                 libs,
                 app_meta,
             );
             println!(
-                "Executado: {} | Instruções: {} | Assets AAssetManager: {} | GLSurfaceView: {}",
+                "Executado: {} | Instruções: {} | Assets AAssetManager: {} | GLSurfaceView: {} | Renderer: {}",
                 report.executed,
                 report.instructions_executed,
                 native_asset_count(),
-                report.gl_surface_requested
+                report.gl_surface_requested,
+                report.has_gl_renderer
             );
             if !report.loaded_elf_modules.is_empty() {
                 println!(
@@ -132,6 +133,18 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+            }
+            if let Some(ref mut session) = session_opt {
+                if session.has_gl_renderer() {
+                    let surf_res = session.step_gl_surface_created(820, 540);
+                    let frame_res = session.step_gl_draw_frame();
+                    println!(
+                        "GLSurfaceView Lifecycle: onSurfaceCreated={:?} | onDrawFrame={:?} | GL calls={}",
+                        surf_res,
+                        frame_res,
+                        session.gl_draw_calls()
+                    );
+                }
             }
         }
     }

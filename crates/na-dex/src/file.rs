@@ -174,19 +174,30 @@ impl DexFile {
         method_name: &str,
         proto_idx: Option<u16>,
     ) -> Result<(DexClassDef, DexEncodedMethod), DexError> {
-        let cls = self
-            .find_class(class_name)
-            .ok_or_else(|| DexError::ClassNotFound(class_name.to_string()))?
-            .clone();
-        let data = self.parse_class_data(&cls)?;
-        for m in data.direct_methods.into_iter().chain(data.virtual_methods) {
-            if let Some(meta) = self.methods.get(m.method_idx as usize) {
-                if meta.name == method_name
-                    && proto_idx.map_or(true, |p| meta.proto_idx == p)
-                {
-                    return Ok((cls, m));
+        let mut current = Some(class_name.to_string());
+        let mut hops = 0usize;
+        while let Some(cur_name) = current {
+            if hops > 16 {
+                break;
+            }
+            hops += 1;
+            let Some(cls) = self.find_class(&cur_name).cloned() else {
+                break;
+            };
+            let data = self.parse_class_data(&cls)?;
+            for m in data.direct_methods.into_iter().chain(data.virtual_methods) {
+                if let Some(meta) = self.methods.get(m.method_idx as usize) {
+                    if meta.name == method_name
+                        && proto_idx.map_or(true, |p| meta.proto_idx == p)
+                    {
+                        return Ok((cls, m));
+                    }
                 }
             }
+            if method_name == "<init>" || method_name == "<clinit>" {
+                break;
+            }
+            current = cls.superclass_name;
         }
         Err(DexError::MethodNotFound(format!("{class_name}.{method_name}")))
     }

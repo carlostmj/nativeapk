@@ -279,6 +279,11 @@ extern "C" {
         module_id: u32,
         run_full_lifecycle: u8,
     ) -> NaNativeActivityReportRaw;
+    fn na_native_gl_begin_frame(width: i32, height: i32);
+    fn na_native_gl_end_frame();
+    fn na_native_gl_clear_color(r: f32, g: f32, b: f32, a: f32);
+    fn na_native_gl_clear(mask: u32);
+    fn na_native_gl_viewport(x: i32, y: i32, w: i32, h: i32);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,6 +520,26 @@ pub fn gl_render_frame(width: i32, height: i32, phase_rad: f32) {
 
 pub fn gl_detach_window() {
     unsafe { na_native_gl_detach_window() }
+}
+
+pub fn gl_begin_frame(width: i32, height: i32) {
+    unsafe { na_native_gl_begin_frame(width, height) }
+}
+
+pub fn gl_end_frame() {
+    unsafe { na_native_gl_end_frame() }
+}
+
+pub fn gl_clear_color(r: f32, g: f32, b: f32, a: f32) {
+    unsafe { na_native_gl_clear_color(r, g, b, a) }
+}
+
+pub fn gl_clear(mask: u32) {
+    unsafe { na_native_gl_clear(mask) }
+}
+
+pub fn gl_viewport(x: i32, y: i32, w: i32, h: i32) {
+    unsafe { na_native_gl_viewport(x, y, w, h) }
 }
 
 pub fn register_native_asset(path: &str, bytes: &[u8]) {

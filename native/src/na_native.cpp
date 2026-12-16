@@ -61,3 +61,23 @@ extern "C" uint32_t na_native_asset_count(void) {
 extern "C" int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) {
     return na::jni::invoke_java_i64(fn_addr, arg0, arg1);
 }
+
+extern "C" void na_native_gl_begin_frame(int32_t width, int32_t height) {
+    na::gles::begin_surface_frame(width, height);
+}
+
+extern "C" void na_native_gl_end_frame(void) {
+    na::gles::end_surface_frame();
+}
+
+extern "C" void na_native_gl_clear_color(float r, float g, float b, float a) {
+    na::gles::host_gl_clear_color(r, g, b, a);
+}
+
+extern "C" void na_native_gl_clear(uint32_t mask) {
+    na::gles::host_gl_clear(mask);
+}
+
+extern "C" void na_native_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) {
+    na::gles::host_gl_viewport(x, y, w, h);
+}

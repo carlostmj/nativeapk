@@ -33,4 +33,14 @@ void render_surface_frame(int32_t width, int32_t height, float phase_rad) noexce
 /** Libera o contexto OpenGL anexado. */
 void detach_window_surface() noexcept;
 
+/** Prepara o contexto OpenGL anexado para comandos de um frame de app/jogo. */
+void begin_surface_frame(int32_t width, int32_t height) noexcept;
+
+/** Apresenta o frame renderizado no contexto OpenGL anexado (`SwapBuffers`). */
+void end_surface_frame() noexcept;
+
+void host_gl_clear_color(float r, float g, float b, float a) noexcept;
+void host_gl_clear(uint32_t mask) noexcept;
+void host_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept;
+
 } // namespace na::gles

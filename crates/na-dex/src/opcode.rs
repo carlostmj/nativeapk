@@ -102,6 +102,8 @@ pub enum DalvikOpcode {
     ArrayLength,
     NewInstance,
     NewArray,
+    FilledNewArray,
+    FilledNewArrayRange,
     FillArrayData,
     Throw,
     Goto,
@@ -165,6 +167,8 @@ impl DalvikOpcode {
             0x21 => Self::ArrayLength,
             0x22 => Self::NewInstance,
             0x23 => Self::NewArray,
+            0x24 => Self::FilledNewArray,
+            0x25 => Self::FilledNewArrayRange,
             0x26 => Self::FillArrayData,
             0x27 => Self::Throw,
             0x28 => Self::Goto,
@@ -290,6 +294,7 @@ pub enum DalvikInstruction {
     ArrayLength { dst: u16, arr: u16 },
     NewInstance { dst: u16, type_idx: u16 },
     NewArray { dst: u16, len_reg: u16, type_idx: u16 },
+    FilledNewArray { type_idx: u16, elements: Vec<u16> },
     Cmp { kind: CmpKind, dst: u16, lhs: u16, rhs: u16 },
     Throw { reg: u16 },
     Goto { offset: i32 },
@@ -492,6 +497,23 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
                 2,
             ))
         }
+        DalvikOpcode::FilledNewArray => {
+            let type_idx = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("filled-new-array"))?;
+            let regs = *insns.get(pc + 2).ok_or(DexError::OutOfBounds("filled-new-array regs"))?;
+            Ok((
+                DalvikInstruction::FilledNewArray {
+                    type_idx,
+                    elements: decode_35c_regs(hi_byte, regs),
+                },
+                3,
+            ))
+        }
+        DalvikOpcode::FilledNewArrayRange => {
+            let type_idx = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("filled-new-array/range"))?;
+            let start = *insns.get(pc + 2).ok_or(DexError::OutOfBounds("filled-new-array/range start"))?;
+            let elements = (0..hi_byte).map(|off| start + off).collect();
+            Ok((DalvikInstruction::FilledNewArray { type_idx, elements }, 3))
+        }
         DalvikOpcode::FillArrayData | DalvikOpcode::PackedSwitch | DalvikOpcode::SparseSwitch => {
             // 31t: 3 units (ignora tabela em execução simplificada)
             Ok((DalvikInstruction::Nop, 3))
@@ -611,23 +633,11 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
         DalvikOpcode::Invoke(kind) => {
             let method_idx = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("invoke method"))?;
             let regs = *insns.get(pc + 2).ok_or(DexError::OutOfBounds("invoke regs"))?;
-            let count = ((hi_byte >> 4) & 0x0F) as usize;
-            let g = hi_byte & 0x0F;
-            let mut args = Vec::with_capacity(count.min(5));
-            let c_d_e_f = [
-                regs & 0x0F,
-                (regs >> 4) & 0x0F,
-                (regs >> 8) & 0x0F,
-                (regs >> 12) & 0x0F,
-            ];
-            for idx in 0..count.min(5) {
-                args.push(if idx < 4 { c_d_e_f[idx] } else { g });
-            }
             Ok((
                 DalvikInstruction::Invoke {
                     kind,
                     method_idx,
-                    args,
+                    args: decode_35c_regs(hi_byte, regs),
                 },
                 3,
             ))
@@ -732,4 +742,18 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
         }
         DalvikOpcode::Unsupported(other) => Err(DexError::UnsupportedOpcode(other)),
     }
+}
+
+fn decode_35c_regs(hi_byte: u16, regs: u16) -> Vec<u16> {
+    let count = ((hi_byte >> 4) & 0x0F) as usize;
+    let g = hi_byte & 0x0F;
+    let c_d_e_f = [
+        regs & 0x0F,
+        (regs >> 4) & 0x0F,
+        (regs >> 8) & 0x0F,
+        (regs >> 12) & 0x0F,
+    ];
+    (0..count.min(5))
+        .map(|idx| if idx < 4 { c_d_e_f[idx] } else { g })
+        .collect()
 }

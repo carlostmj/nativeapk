@@ -259,6 +259,22 @@ impl DalvikVm {
                         }
                         regs[dst as usize] = arr_val;
                     }
+                    DalvikInstruction::FilledNewArray { type_idx, elements } => {
+                        let cls = dex
+                            .types
+                            .get(type_idx as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "[I".into());
+                        let arr_val = self.alloc_object(cls);
+                        if let DalvikValue::Object { id, .. } = &arr_val {
+                            let vals: Vec<DalvikValue> = elements
+                                .iter()
+                                .map(|&r| regs.get(r as usize).cloned().unwrap_or(DalvikValue::Int(0)))
+                                .collect();
+                            self.arrays.insert(*id, vals);
+                        }
+                        last_result = arr_val;
+                    }
                     DalvikInstruction::Cmp { kind, dst, lhs, rhs } => {
                         let v = match kind {
                             CmpKind::Long => {
