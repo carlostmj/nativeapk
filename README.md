@@ -14,7 +14,8 @@ Projeto experimental de **execução direta e empacotamento nativo de aplicativo
 | `na-apk` | Rust | Leitura de APK (ZIP), decodificação AXML (`AndroidManifest.xml`), extração de ABIs e ícones |
 | `na-dex` | Rust | Parser de `classes.dex`, interpretador Dalvik e futuro compilador AOT/JIT (Cranelift) |
 | `na-runtime` | Rust | Camada de compatibilidade Android (`Activity`, `Log`, `AssetManager`, bridge FFI) |
-| `na-packager` | Rust | Empacotador APK → executável nativo (`.exe` stub no Windows / ELF no Linux) |
+| `na-packager` | Rust | Empacotador APK → executável nativo (`.exe` stub no Windows / ELF no Linux) com trailer `NATVAPK1` |
+| `na-stub` | Rust | Executável stub nativo (janela Win32 no Windows / fallback Linux) que carrega APK embutido ou direto |
 | `native/` (`na_native`) | C++20 | Subsistema de baixo nível exposto via C ABI (`na_native.h`): futuro loader ELF `.so`, ponte Bionic/SysV, OpenGL ES/ANGLE e tradução ARM64 |
 
 ---

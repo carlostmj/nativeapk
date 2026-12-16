@@ -6,6 +6,7 @@ members = [
     "crates/na-dex",
     "crates/na-runtime",
     "crates/na-packager",
+    "crates/na-stub",
 ]
 
 [workspace.package]

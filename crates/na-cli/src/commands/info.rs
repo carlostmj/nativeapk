@@ -1,0 +1,23 @@
+use std::env;
+
+use na_runtime::query_native_core;
+
+pub fn execute() {
+    let native = query_native_core();
+    println!("=== NativeAPK System Check ===");
+    println!("OS alvo: {}", env::consts::OS);
+    println!("Arch alvo: {}", env::consts::ARCH);
+    println!("APK module: {}", na_apk::module_status());
+    println!("DEX module: {}", na_dex::module_status());
+    println!("Runtime module: {}", na_runtime::module_status());
+    println!("Packager module: {}", na_packager::module_status());
+    println!(
+        "Native C++20 Core: ABI v{} | OS={} | ARCH={} | ELF={} | GLES={} | ARM64={}",
+        native.abi_version,
+        native.host_os,
+        native.host_arch,
+        native.elf_loader_state,
+        native.graphics_bridge_state,
+        native.arm64_translator_state
+    );
+}

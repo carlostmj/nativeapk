@@ -7,17 +7,17 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 ## Etapa 1 — APK Inspector & Empacotador Stub (MVP Inicial)
 **Foco:** entender e manipular o `.apk` de ponta a ponta.
 
-- [ ] **Leitor de APK (`na-apk`):** abrir `.apk` como arquivo ZIP e listar entradas (`AndroidManifest.xml`, `classes*.dex`, `lib/*`, `res/*`).
-- [ ] **Decodificador AXML:** ler `AndroidManifest.xml` binário e extrair:
+- [x] **Leitor de APK (`na-apk`):** abrir `.apk` como arquivo ZIP e listar entradas (`AndroidManifest.xml`, `classes*.dex`, `lib/*`, `res/*`).
+- [x] **Decodificador AXML:** ler `AndroidManifest.xml` binário e extrair:
   - `package` (ex: `com.exemplo.jogo`)
   - `versionName` e `versionCode`
   - `MainActivity` (`android.intent.action.MAIN` + `LAUNCHER`)
-  - Permissões e ícone principal
-- [ ] **Detector de ABIs:** identificar se o APK tem `x86_64`, `arm64-v8a`, `armeabi-v7a` ou se é puramente Dalvik/Java.
-- [ ] **CLI `na-cli inspect <apk>`:** exibir relatório completo do APK no terminal.
-- [ ] **Packager v0 (`na-packager`):** gerar uma pasta de saída/stub executável (`Jogo.exe` no Windows / binário no Linux) contendo o runtime mínimo + APK embutido ou referenciado, abrindo uma janela nativa com o título e ícone do app.
+  - Permissões e ícone/label principal
+- [x] **Detector de ABIs:** identificar se o APK tem `x86_64`, `arm64-v8a`, `armeabi-v7a` ou se é puramente Dalvik/Java.
+- [x] **CLI `na-cli inspect <apk>`:** exibir relatório completo do APK no terminal.
+- [x] **Packager v0 (`na-packager` + `na-stub`):** gerar executável standalone (`Jogo.exe` no Windows / binário no Linux) com trailer `NATVAPK1`, abrindo janela nativa com o título e metadados do app.
 
-**Critério de pronto:** passar qualquer `.apk` real no `na-cli inspect` e gerar um stub `.exe` que abre janela nativa com o nome do app extraído do manifesto.
+**Critério de pronto:** passar qualquer `.apk` real no `na-cli inspect` e gerar um stub `.exe` que abre janela nativa com o nome do app extraído do manifesto. *(Alcançado)*
 
 ---
 

@@ -1,0 +1,10 @@
+[package]
+name = "na-stub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Executável stub nativo do NativeAPK (abre janela nativa para APKs empacotados ou diretos)."
+
+[dependencies]
+na-apk.workspace = true
+na-packager.workspace = true

@@ -1,39 +1,34 @@
-use std::env;
+mod cli;
+mod commands;
+mod stub_locator;
 
-fn print_usage() {
-    println!("NativeAPK v{} — Runtime & Packager Experimental de APKs", env!("CARGO_PKG_VERSION"));
-    println!();
-    println!("Uso:");
-    println!("  na-cli info                Mostra status dos subsistemas (Rust + Native C++20)");
-    println!("  na-cli inspect <arquivo>   Inspeciona metadados de um APK (em construção - Etapa 1)");
-    println!("  na-cli run <arquivo>       Executa um APK diretamente no runtime (em construção)");
-    println!("  na-cli pack <arquivo>      Gera bundle/executável nativo a partir de um APK (em construção)");
+use std::env;
+use std::process;
+
+use cli::{parse_args, print_usage, CliCommand};
+
+fn run() -> Result<(), String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    match parse_args(&raw_args)? {
+        CliCommand::Help => {
+            print_usage();
+            Ok(())
+        }
+        CliCommand::Info => {
+            commands::info::execute();
+            Ok(())
+        }
+        CliCommand::Inspect { apk_path } => commands::inspect::execute(&apk_path),
+        CliCommand::Pack { apk_path, output } => {
+            commands::pack::execute(&apk_path, output.as_deref())
+        }
+        CliCommand::Run { apk_path } => commands::run::execute(&apk_path),
+    }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("info") => {
-            println!("=== NativeAPK System Check ===");
-            println!("OS alvo: {}", env::consts::OS);
-            println!("Arch alvo: {}", env::consts::ARCH);
-            println!("APK module: {}", na_apk::module_status());
-            println!("DEX module: {}", na_dex::module_status());
-            println!("Runtime module: {}", na_runtime::module_status());
-            println!("Packager module: {}", na_packager::module_status());
-        }
-        Some("inspect") => {
-            let path = args.get(2).map(String::as_str).unwrap_or("<não informado>");
-            println!("[Etapa 1] Inspeção de APK ainda será implementada para: {path}");
-        }
-        Some("run") => {
-            let path = args.get(2).map(String::as_str).unwrap_or("<não informado>");
-            println!("[Etapa 2+] Execução direta ainda será implementada para: {path}");
-        }
-        Some("pack") => {
-            let path = args.get(2).map(String::as_str).unwrap_or("<não informado>");
-            println!("[Etapa 1/4] Empacotamento APK -> EXE ainda será implementado para: {path}");
-        }
-        _ => print_usage(),
+    if let Err(err) = run() {
+        eprintln!("Erro: {err}");
+        process::exit(1);
     }
 }

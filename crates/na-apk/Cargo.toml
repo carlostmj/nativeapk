@@ -6,3 +6,4 @@ license.workspace = true
 description = "Parser de pacotes APK (ZIP), decodificador AXML (AndroidManifest.xml) e extrator de ABIs/recursos."
 
 [dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }

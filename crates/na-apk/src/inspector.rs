@@ -1,0 +1,162 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Cursor, Read, Seek};
+use std::path::Path;
+
+use zip::ZipArchive;
+
+use crate::abi::AndroidAbi;
+use crate::arsc::resolve_resource_string;
+use crate::axml::{parse_manifest, ManifestInfo};
+use crate::error::ApkError;
+
+/// Classificação tipada de cada entrada encontrada dentro do ZIP do `.apk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApkEntryKind {
+    Manifest,
+    Dex(String),
+    NativeLib { abi: AndroidAbi, lib_name: String },
+    ResourcesArsc,
+    Asset,
+    Other,
+}
+
+impl ApkEntryKind {
+    pub fn classify(name: &str, is_dir: bool) -> Self {
+        if name == "AndroidManifest.xml" {
+            Self::Manifest
+        } else if is_top_level_dex(name) {
+            Self::Dex(name.to_string())
+        } else if let Some((abi, lib_name)) = parse_native_lib_path(name) {
+            Self::NativeLib {
+                abi: AndroidAbi::from_folder(abi),
+                lib_name: lib_name.to_string(),
+            }
+        } else if name == "resources.arsc" {
+            Self::ResourcesArsc
+        } else if name.starts_with("assets/") && !is_dir {
+            Self::Asset
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Metadados completos extraídos de um arquivo APK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApkMetadata {
+    pub file_size: u64,
+    pub entry_count: usize,
+    pub manifest: ManifestInfo,
+    pub dex_files: Vec<String>,
+    pub native_libs: BTreeMap<AndroidAbi, Vec<String>>,
+    pub has_resources_arsc: bool,
+    pub asset_count: usize,
+}
+
+impl ApkMetadata {
+    pub fn abis(&self) -> Vec<&AndroidAbi> {
+        self.native_libs.keys().collect()
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.manifest
+            .app_label
+            .as_deref()
+            .filter(|s| !s.is_empty() && !s.starts_with('@'))
+            .unwrap_or_else(|| {
+                if self.manifest.package_name.is_empty() {
+                    "NativeAPK App"
+                } else {
+                    self.manifest.package_name.as_str()
+                }
+            })
+    }
+}
+
+/// Lê e inspeciona um arquivo `.apk` no disco.
+pub fn inspect_apk_file(path: impl AsRef<Path>) -> Result<ApkMetadata, ApkError> {
+    let file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    inspect_apk_reader(file, file_size)
+}
+
+/// Lê e inspeciona um `.apk` a partir de bytes em memória.
+pub fn inspect_apk_bytes(bytes: &[u8]) -> Result<ApkMetadata, ApkError> {
+    inspect_apk_reader(Cursor::new(bytes), bytes.len() as u64)
+}
+
+fn inspect_apk_reader<R: Read + Seek>(reader: R, file_size: u64) -> Result<ApkMetadata, ApkError> {
+    let mut archive = ZipArchive::new(reader)?;
+    let entry_count = archive.len();
+
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut arsc_bytes: Option<Vec<u8>> = None;
+    let mut dex_files = Vec::new();
+    let mut native_libs: BTreeMap<AndroidAbi, Vec<String>> = BTreeMap::new();
+    let mut has_resources_arsc = false;
+    let mut asset_count = 0usize;
+
+    for idx in 0..entry_count {
+        let mut entry = archive.by_index(idx)?;
+        let kind = ApkEntryKind::classify(entry.name(), entry.is_dir());
+
+        match kind {
+            ApkEntryKind::Manifest => {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                manifest_bytes = Some(buf);
+            }
+            ApkEntryKind::Dex(name) => dex_files.push(name),
+            ApkEntryKind::NativeLib { abi, lib_name } => {
+                native_libs.entry(abi).or_default().push(lib_name);
+            }
+            ApkEntryKind::ResourcesArsc => {
+                has_resources_arsc = true;
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                arsc_bytes = Some(buf);
+            }
+            ApkEntryKind::Asset => asset_count += 1,
+            ApkEntryKind::Other => {}
+        }
+    }
+
+    dex_files.sort();
+    for libs in native_libs.values_mut() {
+        libs.sort();
+    }
+
+    let manifest_raw = manifest_bytes.ok_or(ApkError::MissingManifest)?;
+    let mut manifest = parse_manifest(&manifest_raw)?;
+
+    if let (Some(res_id), Some(arsc)) = (manifest.app_label_res_id, arsc_bytes.as_deref()) {
+        if let Some(resolved_label) = resolve_resource_string(arsc, res_id) {
+            manifest.app_label = Some(resolved_label);
+        }
+    }
+
+    Ok(ApkMetadata {
+        file_size,
+        entry_count,
+        manifest,
+        dex_files,
+        native_libs,
+        has_resources_arsc,
+        asset_count,
+    })
+}
+
+fn is_top_level_dex(name: &str) -> bool {
+    !name.contains('/') && name.starts_with("classes") && name.ends_with(".dex")
+}
+
+fn parse_native_lib_path(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("lib/")?;
+    let (abi, file) = rest.split_once('/')?;
+    if !abi.is_empty() && file.ends_with(".so") && !file.contains('/') {
+        Some((abi, file))
+    } else {
+        None
+    }
+}
