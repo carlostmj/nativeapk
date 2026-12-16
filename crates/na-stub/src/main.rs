@@ -11,7 +11,7 @@ use std::process;
 
 use na_apk::{
     inspect_apk_file, read_apk_assets_from_bytes, read_apk_dex_blobs_from_bytes,
-    read_apk_native_libs_from_bytes, AndroidAbi,
+    read_apk_icon_from_bytes, read_apk_native_libs_from_bytes, AndroidAbi,
 };
 use na_dex::DexFile;
 use na_packager::{read_embedded_payload, StubManifest};
@@ -24,6 +24,7 @@ use mode::{StubAction, StubLaunchPlan, StubRenderMode, StubSource};
 
 pub struct StubPresentation {
     pub manifest: StubManifest,
+    pub icon_bytes: Option<Vec<u8>>,
     pub vm_summary: String,
     pub gl_surface_requested: bool,
     pub session: Option<DalvikSession>,
@@ -46,10 +47,11 @@ fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, St
         }
     };
 
-    let (vm_summary, gl_surface_requested, session) =
-        execute_vm_pipeline(&manifest, &apk_bytes);
+    let (vm_summary, gl_surface_requested, session) = execute_vm_pipeline(&manifest, &apk_bytes);
+    let icon_bytes = read_apk_icon_from_bytes(&apk_bytes).ok().flatten();
     Ok(Some(StubPresentation {
         manifest,
+        icon_bytes,
         vm_summary,
         gl_surface_requested,
         session,
@@ -116,7 +118,11 @@ fn execute_vm_pipeline(
 fn format_vm_report(report: &ActivityLaunchReport) -> String {
     let mut lines = vec![format!(
         "Dalvik VM (Etapa 2): onCreate={} | {} instruções | Assets={} | GLSurfaceView={}",
-        if report.executed { "ok" } else { "não iniciado" },
+        if report.executed {
+            "ok"
+        } else {
+            "não iniciado"
+        },
         report.instructions_executed,
         native_asset_count(),
         report.gl_surface_requested,
@@ -170,7 +176,11 @@ fn main() {
             platform::attach_parent_console();
             eprintln!("na-stub: nenhum APK embutido (NATVAPK1) e nenhum caminho .apk informado.");
             eprintln!("Use `na-cli pack <arquivo.apk>` para gerar um executável standalone.");
-            process::exit(if plan.action == StubAction::CheckOnly { 2 } else { 1 });
+            process::exit(if plan.action == StubAction::CheckOnly {
+                2
+            } else {
+                1
+            });
         }
         Err(err) => {
             platform::attach_parent_console();
@@ -198,6 +208,7 @@ fn main() {
         StubAction::ShowWindow => {
             if let Err(err) = platform::present_app(
                 &pres.manifest,
+                pres.icon_bytes.as_deref(),
                 &pres.vm_summary,
                 effective_render,
                 pres.session,

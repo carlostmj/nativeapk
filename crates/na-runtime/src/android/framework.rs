@@ -4,7 +4,8 @@ use std::fmt;
 use na_dex::{DalvikValue, HostCallOutcome};
 
 use crate::ffi::{
-    call_jni_onload, find_elf_export, invoke_java_i64, load_elf_x86_64_bytes, ElfStatus,
+    call_jni_onload, find_elf_export, invoke_java_i64_args, load_elf_x86_64_bytes,
+    register_native_primitive_array, unregister_native_primitive_array, ElfStatus,
 };
 
 /// Nível de log do `android.util.Log`.
@@ -52,6 +53,7 @@ pub enum FrameworkClass {
     ViewConfiguration,
     StringBuilder,
     System,
+    Looper,
     Object,
     Unknown,
 }
@@ -72,6 +74,7 @@ impl FrameworkClass {
             "Landroid/view/ViewConfiguration;" => Self::ViewConfiguration,
             "Ljava/lang/StringBuilder;" => Self::StringBuilder,
             "Ljava/lang/System;" => Self::System,
+            "Landroid/os/Looper;" => Self::Looper,
             "Ljava/lang/Object;" => Self::Object,
             _ => Self::Unknown,
         }
@@ -103,6 +106,11 @@ pub struct FrameworkState {
     string_builders: BTreeMap<u32, String>,
 }
 
+enum PendingJniArray {
+    Long { id: u32, values: Vec<i64> },
+    Byte { id: u32, values: Vec<i8> },
+}
+
 impl FrameworkState {
     pub fn set_available_native_libs(&mut self, libs: BTreeMap<String, Vec<u8>>) {
         self.available_native_libs = libs;
@@ -113,7 +121,9 @@ impl FrameworkState {
         class_desc: &str,
         method_name: &str,
         args: &[DalvikValue],
-    ) -> Option<(u32, u64, String, i64)> {
+        mut arrays: Option<&mut BTreeMap<u32, Vec<DalvikValue>>>,
+        is_static: bool,
+    ) -> Option<(u32, u64, String, DalvikValue)> {
         if self.loaded_elf_modules.is_empty() && !self.available_native_libs.is_empty() {
             // Pré-carrega libs x86_64 conhecidas se o app chamar JNI nativo sem System.loadLibrary explícito
             let names: Vec<String> = self.available_native_libs.keys().cloned().collect();
@@ -132,9 +142,104 @@ impl FrameworkState {
         let symbol = jni_mangle(class_desc, method_name);
         for &module_id in &self.loaded_elf_modules {
             if let Some(addr) = find_elf_export(module_id, &symbol) {
-                let a0 = numeric_jni_arg(args.first());
-                let a1 = numeric_jni_arg(args.get(1));
-                let ret = invoke_java_i64(addr, a0, a1);
+                let (jni_receiver, dex_args) = if is_static {
+                    (0x1234u64, args)
+                } else {
+                    let receiver = match args.first()? {
+                        DalvikValue::Object { id, .. } => *id as u64,
+                        _ => return None,
+                    };
+                    (receiver, &args[1..])
+                };
+                let mut array_buffers = Vec::new();
+                let mut native_args = Vec::with_capacity(dex_args.len());
+                for arg in dex_args {
+                    match arg {
+                        DalvikValue::Int(value) => native_args.push(*value as u64),
+                        DalvikValue::Long(value) => native_args.push(*value as u64),
+                        DalvikValue::Float(value) => native_args.push(value.to_bits() as u64),
+                        DalvikValue::Object { id, class_name }
+                            if matches!(class_name.as_str(), "[J" | "[B") =>
+                        {
+                            let map = arrays.as_deref_mut()?;
+                            let elements = map.get(id)?;
+                            if class_name == "[J" {
+                                array_buffers.push(PendingJniArray::Long {
+                                    id: *id,
+                                    values: elements
+                                        .iter()
+                                        .map(|v| match v {
+                                            DalvikValue::Long(n) => *n,
+                                            DalvikValue::Int(n) => *n as i64,
+                                            _ => 0,
+                                        })
+                                        .collect(),
+                                });
+                            } else {
+                                array_buffers.push(PendingJniArray::Byte {
+                                    id: *id,
+                                    values: elements
+                                        .iter()
+                                        .map(|v| v.as_int() as i8)
+                                        .collect(),
+                                });
+                            }
+                            native_args.push(*id as u64);
+                        }
+                        DalvikValue::Object { id, .. } => native_args.push(*id as u64),
+                        DalvikValue::String(_) | DalvikValue::Null | DalvikValue::Void => {
+                            native_args.push(0)
+                        }
+                    }
+                }
+
+                for array in &mut array_buffers {
+                    match array {
+                        PendingJniArray::Long { id, values } => register_native_primitive_array(
+                            *id as u64,
+                            values.as_mut_ptr().cast(),
+                            values.len(),
+                            std::mem::size_of::<i64>(),
+                        ),
+                        PendingJniArray::Byte { id, values } => register_native_primitive_array(
+                            *id as u64,
+                            values.as_mut_ptr().cast(),
+                            values.len(),
+                            std::mem::size_of::<i8>(),
+                        ),
+                    }
+                }
+                let raw_ret = invoke_java_i64_args(addr, jni_receiver, &native_args);
+                for array in array_buffers {
+                    match array {
+                        PendingJniArray::Long { id, values } => {
+                            unregister_native_primitive_array(id as u64);
+                            if let Some(target) = arrays.as_deref_mut().and_then(|m| m.get_mut(&id)) {
+                                *target = values.into_iter().map(DalvikValue::Long).collect();
+                            }
+                        }
+                        PendingJniArray::Byte { id, values } => {
+                            unregister_native_primitive_array(id as u64);
+                            if let Some(target) = arrays.as_deref_mut().and_then(|m| m.get_mut(&id)) {
+                                *target = values.into_iter().map(|v| DalvikValue::Int(v as i32)).collect();
+                            }
+                        }
+                    }
+                }
+                let ret = if class_desc == "Lcom/badlogic/gdx/graphics/g2d/Gdx2DPixmap;"
+                    && matches!(method_name, "newPixmap" | "load")
+                {
+                    if raw_ret == 0 {
+                        DalvikValue::Null
+                    } else {
+                        DalvikValue::Object {
+                            id: raw_ret as u32,
+                            class_name: "Ljava/nio/ByteBuffer;".into(),
+                        }
+                    }
+                } else {
+                    DalvikValue::Long(raw_ret)
+                };
                 return Some((module_id, addr, symbol, ret));
             }
         }
@@ -176,6 +281,7 @@ impl FrameworkState {
             FrameworkClass::ViewConfiguration => handle_view_configuration(method_name),
             FrameworkClass::StringBuilder => self.handle_string_builder(method_name, args),
             FrameworkClass::System => self.handle_system(method_name, args),
+            FrameworkClass::Looper => handle_looper(method_name),
             FrameworkClass::Object | FrameworkClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
@@ -341,11 +447,21 @@ impl FrameworkState {
     }
 }
 
-fn numeric_jni_arg(val: Option<&DalvikValue>) -> i64 {
-    match val {
-        Some(DalvikValue::Int(n)) => *n as i64,
-        Some(DalvikValue::Long(n)) => *n,
-        _ => 0,
+fn handle_looper(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "getMainLooper" | "myLooper" => HostCallOutcome::Handled(DalvikValue::Object {
+            id: 2000,
+            class_name: "Landroid/os/Looper;".into(),
+        }),
+        "getThread" => HostCallOutcome::Handled(DalvikValue::Object {
+            id: 9001,
+            class_name: "Ljava/lang/Thread;".into(),
+        }),
+        "isCurrentThread" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+        "prepareMainLooper" | "loop" | "quit" | "quitSafely" => {
+            HostCallOutcome::Handled(DalvikValue::Void)
+        }
+        _ => HostCallOutcome::Unhandled,
     }
 }
 

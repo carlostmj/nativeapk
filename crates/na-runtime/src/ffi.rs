@@ -284,6 +284,19 @@ extern "C" {
     fn na_native_clear_assets();
     fn na_native_asset_count() -> u32;
     fn na_native_invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64;
+    fn na_native_invoke_java_i64_args(
+        fn_addr: u64,
+        receiver: u64,
+        args: *const u64,
+        count: usize,
+    ) -> i64;
+    fn na_native_register_primitive_array(
+        handle: u64,
+        data: *mut c_void,
+        count: usize,
+        element_size: usize,
+    );
+    fn na_native_unregister_primitive_array(handle: u64);
     fn na_native_inspect_arm64_elf(data: *const u8, len: usize) -> NaArm64AnalysisReportRaw;
     fn na_native_exec_arm64_export(
         data: *const u8,
@@ -720,6 +733,23 @@ pub fn native_asset_count() -> u32 {
 
 pub fn invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64 {
     unsafe { na_native_invoke_java_i64(fn_addr, arg0, arg1) }
+}
+
+pub fn invoke_java_i64_args(fn_addr: u64, receiver: u64, args: &[u64]) -> i64 {
+    unsafe { na_native_invoke_java_i64_args(fn_addr, receiver, args.as_ptr(), args.len()) }
+}
+
+pub fn register_native_primitive_array(
+    handle: u64,
+    data: *mut c_void,
+    count: usize,
+    element_size: usize,
+) {
+    unsafe { na_native_register_primitive_array(handle, data, count, element_size) }
+}
+
+pub fn unregister_native_primitive_array(handle: u64) {
+    unsafe { na_native_unregister_primitive_array(handle) }
 }
 
 pub fn run_native_activity(module_id: u32, run_full_lifecycle: bool) -> NativeActivityReport {

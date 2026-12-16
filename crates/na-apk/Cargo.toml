@@ -7,3 +7,4 @@ description = "Parser de pacotes APK (ZIP), decodificador AXML (AndroidManifest.
 
 [dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
+resvg = "0.45"

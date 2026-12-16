@@ -84,6 +84,60 @@ pub fn resolve_resource_string(arsc_bytes: &[u8], raw_id: u32) -> Option<String>
     best_match.map(|(_, s)| s)
 }
 
+/// Resolve valores de cor ARSC empacotados como `0xAARRGGBB`.
+pub fn resolve_resource_color(arsc_bytes: &[u8], raw_id: u32) -> Option<u32> {
+    if arsc_bytes.len() < 12
+        || ResChunkType::from_u16(read_u16(arsc_bytes, 0).ok()?) != ResChunkType::Table
+    {
+        return None;
+    }
+    let target = ResourceId::from_u32(raw_id);
+    let header_size = read_u16(arsc_bytes, 2).ok()? as usize;
+    let total_size = (read_u32(arsc_bytes, 4).ok()? as usize).min(arsc_bytes.len());
+    let mut pos = header_size;
+    let mut fallback = None;
+    while pos + 8 <= total_size {
+        let kind = ResChunkType::from_u16(read_u16(arsc_bytes, pos).ok()?);
+        let chunk_size = read_u32(arsc_bytes, pos + 4).ok()? as usize;
+        let chunk_header = read_u16(arsc_bytes, pos + 2).ok()? as usize;
+        if chunk_size < 8 || pos + chunk_size > total_size {
+            break;
+        }
+        let chunk = &arsc_bytes[pos..pos + chunk_size];
+        if kind == ResChunkType::TablePackage && read_u32(chunk, 8).ok()? as u8 == target.package_id
+        {
+            let mut child_pos = chunk_header;
+            while child_pos + 8 <= chunk.len() {
+                let child_kind = ResChunkType::from_u16(read_u16(chunk, child_pos).ok()?);
+                let child_header = read_u16(chunk, child_pos + 2).ok()? as usize;
+                let child_size = read_u32(chunk, child_pos + 4).ok()? as usize;
+                if child_size < 8 || child_pos + child_size > chunk.len() {
+                    break;
+                }
+                let child = &chunk[child_pos..child_pos + child_size];
+                if child_kind == ResChunkType::TableType
+                    && child.len() >= 28
+                    && child[8] == target.type_id
+                {
+                    if let Some((dtype, data)) =
+                        lookup_type_entry_raw(child, child_header, target.entry_id)
+                    {
+                        if matches!(dtype, ResValueType::IntHex | ResValueType::IntDec) {
+                            if is_default_locale_config(child) {
+                                return Some(data);
+                            }
+                            fallback.get_or_insert(data);
+                        }
+                    }
+                }
+                child_pos += child_size;
+            }
+        }
+        pos += chunk_size;
+    }
+    fallback
+}
+
 fn scan_package(
     pkg_chunk: &[u8],
     pkg_header_size: usize,
@@ -141,6 +195,15 @@ fn lookup_type_entry(
     entry_id: u16,
     global_pool: &GlobalPoolSlice<'_>,
 ) -> Option<String> {
+    let (dtype, data) = lookup_type_entry_raw(chunk, header_size, entry_id)?;
+    resolve_value(dtype, data, global_pool)
+}
+
+fn lookup_type_entry_raw(
+    chunk: &[u8],
+    header_size: usize,
+    entry_id: u16,
+) -> Option<(ResValueType, u32)> {
     let flags = chunk[9];
     let entry_count = read_u32(chunk, 12).ok()? as usize;
     let entries_start = read_u32(chunk, 16).ok()? as usize;
@@ -170,7 +233,7 @@ fn lookup_type_entry(
     if (entry_flags & ENTRY_FLAG_COMPACT) != 0 {
         let dtype = ResValueType::from_u8(((entry_flags >> 8) & 0xFF) as u8);
         let data = read_u32(chunk, entry_pos + 4).ok()?;
-        return resolve_value(dtype, data, global_pool);
+        return Some((dtype, data));
     }
 
     if (entry_flags & ENTRY_FLAG_COMPLEX) != 0 {
@@ -183,7 +246,7 @@ fn lookup_type_entry(
     }
     let dtype = ResValueType::from_u8(chunk[val_pos + 3]);
     let data = read_u32(chunk, val_pos + 4).ok()?;
-    resolve_value(dtype, data, global_pool)
+    Some((dtype, data))
 }
 
 fn find_sparse_offset(

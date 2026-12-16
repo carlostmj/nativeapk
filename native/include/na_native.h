@@ -193,6 +193,10 @@ uint32_t na_native_asset_count(void);
 
 /** Invoca uma função JNI `Java_*` simples recebendo `(JNIEnv*, jclass, int64, int64)` em ABI SysV. */
 int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1);
+int64_t na_native_invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver,
+                                       const uint64_t* args, size_t count);
+void na_native_register_primitive_array(uint64_t handle, void* data, size_t count, size_t element_size);
+void na_native_unregister_primitive_array(uint64_t handle);
 
 /** Decodifica segmentos executáveis de um ELF64 `arm64-v8a` e contabiliza instruções. */
 NaArm64AnalysisReport na_native_inspect_arm64_elf(const uint8_t* data, size_t len);

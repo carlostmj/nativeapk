@@ -63,6 +63,20 @@ extern "C" int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int
     return na::jni::invoke_java_i64(fn_addr, arg0, arg1);
 }
 
+extern "C" int64_t na_native_invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver,
+                                                     const uint64_t* args, size_t count) {
+    return na::jni::invoke_java_i64_args(fn_addr, receiver, args, count);
+}
+
+extern "C" void na_native_register_primitive_array(uint64_t handle, void* data, size_t count,
+                                                     size_t element_size) {
+    na::jni::register_primitive_array(handle, data, count, element_size);
+}
+
+extern "C" void na_native_unregister_primitive_array(uint64_t handle) {
+    na::jni::unregister_primitive_array(handle);
+}
+
 extern "C" void na_native_gl_begin_frame(int32_t width, int32_t height) {
     na::gles::begin_surface_frame(width, height);
 }

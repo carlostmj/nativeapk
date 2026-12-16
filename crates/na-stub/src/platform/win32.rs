@@ -1,6 +1,7 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
@@ -51,8 +52,11 @@ const FW_NORMAL: i32 = 400;
 const DEFAULT_CHARSET: DWORD = 1;
 const CLEARTYPE_QUALITY: DWORD = 5;
 const GWLP_USERDATA: i32 = -21;
+const GCLP_HICON: i32 = -14;
+const GCLP_HICONSM: i32 = -34;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_NCCREATE: UINT = 0x0081;
+const WM_SETICON: UINT = 0x0080;
 const PM_REMOVE: UINT = 0x0001;
 const WM_QUIT: UINT = 0x0012;
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
@@ -111,6 +115,36 @@ struct PAINTSTRUCT {
 struct POINT {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+struct BITMAPINFOHEADER {
+    biSize: DWORD,
+    biWidth: i32,
+    biHeight: i32,
+    biPlanes: u16,
+    biBitCount: u16,
+    biCompression: DWORD,
+    biSizeImage: DWORD,
+    biXPelsPerMeter: i32,
+    biYPelsPerMeter: i32,
+    biClrUsed: DWORD,
+    biClrImportant: DWORD,
+}
+
+#[repr(C)]
+struct BITMAPINFO {
+    bmiHeader: BITMAPINFOHEADER,
+    bmiColors: [u32; 1],
+}
+
+#[repr(C)]
+struct ICONINFO {
+    fIcon: BOOL,
+    xHotspot: DWORD,
+    yHotspot: DWORD,
+    hbmMask: HGDIOBJ,
+    hbmColor: HGDIOBJ,
 }
 
 #[repr(C)]
@@ -175,6 +209,10 @@ extern "system" {
     ) -> i32;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    fn SetClassLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn DestroyIcon(hIcon: HICON) -> BOOL;
+    fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
 }
 
 #[link(name = "gdi32")]
@@ -200,6 +238,21 @@ extern "system" {
         iPitchAndFamily: DWORD,
         pszFaceName: *const u16,
     ) -> HFONT;
+    fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BITMAPINFO,
+        usage: UINT,
+        ppvBits: *mut *mut c_void,
+        hSection: *mut c_void,
+        offset: DWORD,
+    ) -> HGDIOBJ;
+    fn CreateBitmap(
+        nWidth: i32,
+        nHeight: i32,
+        nPlanes: UINT,
+        nBitsPixel: UINT,
+        lpBits: *const c_void,
+    ) -> HGDIOBJ;
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -216,6 +269,86 @@ pub fn attach_parent_console() {
     }
 }
 
+unsafe fn create_icon_from_png(bytes: &[u8]) -> Option<HICON> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut decoded = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut decoded).ok()?;
+    let (width, height) = (info.width as i32, info.height as i32);
+    if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let source = &decoded[..info.buffer_size()];
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for px in source.chunks_exact(4) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in source.chunks_exact(3) {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in source.chunks_exact(2) {
+                bgra.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &gray in source {
+                bgra.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as DWORD,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            biSizeImage: bgra.len() as DWORD,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [0],
+    };
+    let mut bits = null_mut();
+    let color_bitmap = CreateDIBSection(null_mut(), &bmi, 0, &mut bits, null_mut(), 0);
+    if color_bitmap.is_null() || bits.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
+    let mask_bitmap = CreateBitmap(width, height, 1, 1, null());
+    if mask_bitmap.is_null() {
+        DeleteObject(color_bitmap);
+        return None;
+    }
+    let icon_info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bitmap,
+        hbmColor: color_bitmap,
+    };
+    let icon = CreateIconIndirect(&icon_info);
+    DeleteObject(mask_bitmap);
+    DeleteObject(color_bitmap);
+    if icon.is_null() {
+        None
+    } else {
+        Some(icon)
+    }
+}
+
 pub struct WindowData {
     pub manifest: StubManifest,
     pub vm_summary: String,
@@ -224,6 +357,7 @@ pub struct WindowData {
 
 pub fn show_app_window(
     manifest: &StubManifest,
+    icon_bytes: Option<&[u8]>,
     vm_summary: &str,
     render_mode: StubRenderMode,
     mut session: Option<DalvikSession>,
@@ -232,6 +366,9 @@ pub fn show_app_window(
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("NativeAPKStubWindow");
         let bg_brush = CreateSolidBrush(rgb(18, 22, 31));
+        let app_icon = icon_bytes
+            .and_then(|bytes| create_icon_from_png(bytes))
+            .unwrap_or(null_mut());
 
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as UINT,
@@ -240,24 +377,25 @@ pub fn show_app_window(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: null_mut(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: bg_brush,
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: app_icon,
         };
 
         if RegisterClassExW(&wc) == 0 {
+            if !app_icon.is_null() {
+                DestroyIcon(app_icon);
+            }
             DeleteObject(bg_brush);
             return Err("falha ao registrar classe de janela Win32".into());
         }
-
-        let title_suffix = match render_mode {
-            StubRenderMode::CardGdi => "NativeAPK",
-            StubRenderMode::OpenGlSurface => "NativeAPK [OpenGL Hardware]",
-        };
-        let title = to_wide(&format!("{} — {title_suffix}", manifest.app_name));
+        let title = to_wide(&format!(
+            "{} ({})",
+            manifest.app_name, manifest.version_name
+        ));
         let data_ptr = Box::into_raw(Box::new(WindowData {
             manifest: manifest.clone(),
             vm_summary: vm_summary.to_string(),
@@ -281,11 +419,20 @@ pub fn show_app_window(
 
         if hwnd.is_null() {
             drop(Box::from_raw(data_ptr));
+            if !app_icon.is_null() {
+                DestroyIcon(app_icon);
+            }
             DeleteObject(bg_brush);
             return Err("falha ao criar janela Win32".into());
         }
 
         ShowWindow(hwnd, SW_SHOW);
+        if !app_icon.is_null() {
+            SetClassLongPtrW(hwnd, GCLP_HICON, app_icon as isize);
+            SetClassLongPtrW(hwnd, GCLP_HICONSM, app_icon as isize);
+            SendMessageW(hwnd, WM_SETICON, 1, app_icon as isize);
+            SendMessageW(hwnd, WM_SETICON, 0, app_icon as isize);
+        }
         UpdateWindow(hwnd);
 
         let gl_attached = if render_mode == StubRenderMode::OpenGlSurface {
@@ -347,6 +494,9 @@ pub fn show_app_window(
         }
 
         DeleteObject(bg_brush);
+        if !app_icon.is_null() {
+            DestroyIcon(app_icon);
+        }
         Ok(())
     }
 }
@@ -450,11 +600,35 @@ unsafe fn draw_manifest_card(hdc: HDC, data: &WindowData, card_rect: &RECT) {
     let m = &data.manifest;
     let font_face = to_wide("Segoe UI");
     let title_font = CreateFontW(
-        30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+        30,
+        0,
+        0,
+        0,
+        FW_BOLD,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        0,
+        0,
+        CLEARTYPE_QUALITY,
+        0,
         font_face.as_ptr(),
     );
     let body_font = CreateFontW(
-        19, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+        19,
+        0,
+        0,
+        0,
+        FW_NORMAL,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        0,
+        0,
+        CLEARTYPE_QUALITY,
+        0,
         font_face.as_ptr(),
     );
 

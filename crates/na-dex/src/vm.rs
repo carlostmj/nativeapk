@@ -183,9 +183,11 @@ impl DalvikVm {
 
         while pc < code.insns.len() {
             if trace.instructions_executed >= self.max_steps {
-                return Err(DexError::ExecutionError(
-                    "limite de instruções da VM atingido".into(),
-                ));
+                return Err(DexError::ExecutionError(format!(
+                    "limite de instrucoes da VM atingido em {} (pc={pc}, total={})",
+                    dex.method_display(method.method_idx as u32),
+                    trace.instructions_executed
+                )));
             }
             trace.instructions_executed += 1;
 

@@ -10,3 +10,4 @@ na-apk.workspace = true
 na-dex.workspace = true
 na-packager.workspace = true
 na-runtime.workspace = true
+png = "0.17"

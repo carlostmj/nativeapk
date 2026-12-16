@@ -34,7 +34,7 @@ impl AndroidFrameworkBridge {
 impl DalvikHostBridge for AndroidFrameworkBridge {
     fn on_invoke(
         &mut self,
-        _kind: InvokeKind,
+        kind: InvokeKind,
         class_desc: &str,
         method_name: &str,
         args: &[DalvikValue],
@@ -49,13 +49,20 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         if let HostCallOutcome::Handled(v) = self.jdk.handle_invoke(class_desc, method_name, args) {
             return HostCallOutcome::Handled(v);
         }
-        if let Some((mod_id, addr, sym, ret)) =
-            self.framework.try_resolve_native_jni(class_desc, method_name, args)
+        if let Some((mod_id, addr, sym, ret)) = self
+            .framework
+            .try_resolve_native_jni(
+                class_desc,
+                method_name,
+                args,
+                None,
+                matches!(kind, InvokeKind::Static),
+            )
         {
             self.framework
                 .resolved_jni_exports
-                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x}) -> 0x{ret:x}"));
-            return HostCallOutcome::Handled(DalvikValue::Long(ret));
+                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x}) -> {}", ret.as_display()));
+            return HostCallOutcome::Handled(ret);
         }
         HostCallOutcome::Unhandled
     }
@@ -141,6 +148,21 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
                 id: new_id,
                 class_name: "[Ljava/lang/String;".into(),
             });
+        }
+        if let Some((mod_id, addr, sym, ret)) = self
+            .framework
+            .try_resolve_native_jni(
+                class_desc,
+                method_name,
+                args,
+                Some(arrays),
+                matches!(kind, InvokeKind::Static),
+            )
+        {
+            self.framework
+                .resolved_jni_exports
+                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x}) -> {}", ret.as_display()));
+            return HostCallOutcome::Handled(ret);
         }
         self.on_invoke(kind, class_desc, method_name, args)
     }
@@ -276,7 +298,7 @@ impl DalvikSession {
             class_name: "Ljavax/microedition/khronos/opengles/GL10;".into(),
         };
         let before = self.trace.instructions_executed;
-        self.vm.max_steps = self.trace.instructions_executed.saturating_add(200_000);
+        self.vm.max_steps = self.trace.instructions_executed.saturating_add(5_000_000);
         if let Some((didx, m)) = find_method_across_dexes(&self.dexes, class_name, "onDrawFrame") {
             self.vm
                 .execute_method_multi(
@@ -345,6 +367,7 @@ pub fn start_dalvik_session(
             continue;
         }
         let mut vm = DalvikVm::default();
+        vm.max_steps = 1_000_000;
         vm.set_static_field("Landroid/os/Build$VERSION;", "SDK_INT", DalvikValue::Int(34));
         vm.set_static_field("Landroid/os/Build$VERSION;", "RELEASE", DalvikValue::String("14".into()));
         vm.set_static_field("Landroid/os/Build;", "MODEL", DalvikValue::String("NativeAPK-PC".into()));

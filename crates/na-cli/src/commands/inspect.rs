@@ -1,9 +1,11 @@
 use std::path::Path;
 
-use na_apk::inspect_apk_file;
+use na_apk::{inspect_apk_file, read_apk_icon_from_bytes};
 
 pub fn execute(apk_path: &Path) -> Result<(), String> {
     let meta = inspect_apk_file(apk_path).map_err(|e| e.to_string())?;
+    let apk_bytes = std::fs::read(apk_path).map_err(|e| e.to_string())?;
+    let icon_bytes = read_apk_icon_from_bytes(&apk_bytes).map_err(|e| e.to_string())?;
     println!("=== NativeAPK Inspector ===");
     println!(
         "Arquivo: {} ({} bytes, {} entradas)",
@@ -14,8 +16,22 @@ pub fn execute(apk_path: &Path) -> Result<(), String> {
     println!("App Name: {}", meta.display_name());
     println!("Package: {}", meta.manifest.package_name);
     println!(
+        "Icon: {} | extracted raster: {}",
+        meta.manifest
+            .app_icon
+            .as_deref()
+            .unwrap_or("<not declared>"),
+        icon_bytes
+            .as_ref()
+            .map(|bytes| format!("{} bytes", bytes.len()))
+            .unwrap_or_else(|| "not found".into())
+    );
+    println!(
         "Versão: {} (code: {})",
-        meta.manifest.version_name.as_deref().unwrap_or("<não informada>"),
+        meta.manifest
+            .version_name
+            .as_deref()
+            .unwrap_or("<não informada>"),
         meta.manifest
             .version_code
             .map(|v| v.to_string())
@@ -50,7 +66,11 @@ pub fn execute(apk_path: &Path) -> Result<(), String> {
     );
     println!(
         "Resources: {} | Assets: {}",
-        if meta.has_resources_arsc { "sim" } else { "não" },
+        if meta.has_resources_arsc {
+            "sim"
+        } else {
+            "não"
+        },
         meta.asset_count
     );
 

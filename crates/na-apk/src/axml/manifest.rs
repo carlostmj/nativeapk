@@ -44,6 +44,7 @@ pub struct ManifestInfo {
     pub app_label: Option<String>,
     pub app_label_res_id: Option<u32>,
     pub app_icon: Option<String>,
+    pub app_icon_res_id: Option<u32>,
     pub main_activity: Option<String>,
     pub permissions: Vec<String>,
     pub activities: Vec<String>,
@@ -78,6 +79,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<ManifestInfo, AxmlError> {
                 info.app_label = label_val.map(AxmlValue::format_display);
                 info.app_label_res_id = label_val.and_then(AxmlValue::as_reference);
                 info.app_icon = child.attr("icon").map(AxmlValue::format_display);
+                info.app_icon_res_id = child.attr("icon").and_then(AxmlValue::as_reference);
                 collect_activities(child, &pkg_name, &mut info);
             }
             _ => {}

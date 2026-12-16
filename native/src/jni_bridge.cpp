@@ -19,12 +19,19 @@ struct DirectBufferRecord {
     int64_t capacity;
 };
 
+struct PrimitiveArrayRecord {
+    void* data;
+    size_t count;
+    size_t element_size;
+};
+
 struct JniRuntimeState {
     std::mutex mu;
     uintptr_t next_handle = 0x1000;
     std::unordered_map<uintptr_t, std::string> classes;
     std::unordered_map<uintptr_t, std::string> strings;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
+    std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
     na::jni::JniCounters counters{};
 };
 
@@ -160,6 +167,60 @@ int64_t impl_get_direct_buffer_capacity(void* buf) noexcept {
     }
 }
 
+void impl_register_array(uint64_t handle, void* data, size_t count, size_t element_size) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        st.arrays[static_cast<uintptr_t>(handle)] = {data, count, element_size};
+    } catch (...) {}
+}
+
+void impl_unregister_array(uint64_t handle) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        st.arrays.erase(static_cast<uintptr_t>(handle));
+    } catch (...) {}
+}
+
+int32_t impl_array_length(void* array) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.arrays.find(reinterpret_cast<uintptr_t>(array));
+        return it == st.arrays.end() ? 0 : static_cast<int32_t>(it->second.count);
+    } catch (...) { return 0; }
+}
+
+void* impl_array_elements(void* array, size_t element_size, uint8_t* is_copy) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.arrays.find(reinterpret_cast<uintptr_t>(array));
+        if (it == st.arrays.end() || it->second.element_size != element_size) return nullptr;
+        if (is_copy) *is_copy = 0;
+        return it->second.data;
+    } catch (...) { return nullptr; }
+}
+
+void impl_array_region(void* array, int32_t start, int32_t length, void* data,
+                       size_t element_size, bool write_to_array) noexcept {
+    if (!data || start < 0 || length < 0) return;
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.arrays.find(reinterpret_cast<uintptr_t>(array));
+        if (it == st.arrays.end() || it->second.element_size != element_size) return;
+        const size_t begin = static_cast<size_t>(start);
+        const size_t size = static_cast<size_t>(length);
+        if (begin > it->second.count || size > it->second.count - begin) return;
+        auto* array_bytes = static_cast<uint8_t*>(it->second.data) + begin * element_size;
+        const size_t byte_count = size * element_size;
+        if (write_to_array) std::memcpy(array_bytes, data, byte_count);
+        else std::memcpy(data, array_bytes, byte_count);
+    } catch (...) {}
+}
+
 // --- Trampolins SysV AMD64 (somente noexcept + delegação simples) ---
 
 NA_SYSV_ABI int32_t vm_destroy(void*) noexcept {
@@ -234,6 +295,33 @@ NA_SYSV_ABI void* jni_get_direct_buffer_address(void*, void* buf) noexcept {
 NA_SYSV_ABI int64_t jni_get_direct_buffer_capacity(void*, void* buf) noexcept {
     return impl_get_direct_buffer_capacity(buf);
 }
+NA_SYSV_ABI int32_t jni_get_array_length(void*, void* array) noexcept {
+    return impl_array_length(array);
+}
+NA_SYSV_ABI int64_t* jni_get_long_array_elements(void*, void* array, uint8_t* is_copy) noexcept {
+    return static_cast<int64_t*>(impl_array_elements(array, sizeof(int64_t), is_copy));
+}
+NA_SYSV_ABI void jni_release_long_array_elements(void*, void*, int64_t*, int32_t) noexcept {}
+NA_SYSV_ABI int8_t* jni_get_byte_array_elements(void*, void* array, uint8_t* is_copy) noexcept {
+    return static_cast<int8_t*>(impl_array_elements(array, sizeof(int8_t), is_copy));
+}
+NA_SYSV_ABI void jni_release_byte_array_elements(void*, void*, int8_t*, int32_t) noexcept {}
+NA_SYSV_ABI void jni_get_long_array_region(void*, void* array, int32_t start, int32_t length,
+                                           int64_t* out) noexcept {
+    impl_array_region(array, start, length, out, sizeof(int64_t), false);
+}
+NA_SYSV_ABI void jni_set_long_array_region(void*, void* array, int32_t start, int32_t length,
+                                           const int64_t* values) noexcept {
+    impl_array_region(array, start, length, const_cast<int64_t*>(values), sizeof(int64_t), true);
+}
+NA_SYSV_ABI void jni_get_byte_array_region(void*, void* array, int32_t start, int32_t length,
+                                           int8_t* out) noexcept {
+    impl_array_region(array, start, length, out, sizeof(int8_t), false);
+}
+NA_SYSV_ABI void jni_set_byte_array_region(void*, void* array, int32_t start, int32_t length,
+                                           const int8_t* values) noexcept {
+    impl_array_region(array, start, length, const_cast<int8_t*>(values), sizeof(int8_t), true);
+}
 
 void init_tables() {
     g_vm_vtable[3] = reinterpret_cast<void*>(&vm_destroy);
@@ -264,6 +352,15 @@ void init_tables() {
     g_env_vtable[168] = reinterpret_cast<void*>(&jni_get_string_utf_length);
     g_env_vtable[169] = reinterpret_cast<void*>(&jni_get_string_utf_chars);
     g_env_vtable[170] = reinterpret_cast<void*>(&jni_release_string_utf_chars);
+    g_env_vtable[171] = reinterpret_cast<void*>(&jni_get_array_length);
+    g_env_vtable[184] = reinterpret_cast<void*>(&jni_get_byte_array_elements);
+    g_env_vtable[188] = reinterpret_cast<void*>(&jni_get_long_array_elements);
+    g_env_vtable[192] = reinterpret_cast<void*>(&jni_release_byte_array_elements);
+    g_env_vtable[196] = reinterpret_cast<void*>(&jni_release_long_array_elements);
+    g_env_vtable[200] = reinterpret_cast<void*>(&jni_get_byte_array_region);
+    g_env_vtable[204] = reinterpret_cast<void*>(&jni_get_long_array_region);
+    g_env_vtable[208] = reinterpret_cast<void*>(&jni_set_byte_array_region);
+    g_env_vtable[212] = reinterpret_cast<void*>(&jni_set_long_array_region);
     g_env_vtable[215] = reinterpret_cast<void*>(&jni_register_natives);
     g_env_vtable[216] = reinterpret_cast<void*>(&jni_unregister_natives);
     g_env_vtable[228] = reinterpret_cast<void*>(&jni_exception_check);
@@ -310,6 +407,35 @@ int64_t invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) noexcept {
     using JavaI64Fn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, int64_t a0, int64_t a1);
     void* dummy_cls = reinterpret_cast<void*>(0x1234);
     return reinterpret_cast<JavaI64Fn>(fn_addr)(get_jni_env(), dummy_cls, arg0, arg1);
+}
+
+int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver, const uint64_t* args,
+                             size_t count) noexcept {
+    if (fn_addr == 0 || (count != 0 && !args) || count > 8) return 0;
+    using JniVariadicFn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, ...);
+    const auto fn = reinterpret_cast<JniVariadicFn>(fn_addr);
+    void* jni_receiver = reinterpret_cast<void*>(receiver);
+    void* env = get_jni_env();
+    switch (count) {
+    case 0: return fn(env, jni_receiver);
+    case 1: return fn(env, jni_receiver, args[0]);
+    case 2: return fn(env, jni_receiver, args[0], args[1]);
+    case 3: return fn(env, jni_receiver, args[0], args[1], args[2]);
+    case 4: return fn(env, jni_receiver, args[0], args[1], args[2], args[3]);
+    case 5: return fn(env, jni_receiver, args[0], args[1], args[2], args[3], args[4]);
+    case 6: return fn(env, jni_receiver, args[0], args[1], args[2], args[3], args[4], args[5]);
+    case 7: return fn(env, jni_receiver, args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+    case 8: return fn(env, jni_receiver, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+    default: return 0;
+    }
+}
+
+void register_primitive_array(uint64_t handle, void* data, size_t count, size_t element_size) noexcept {
+    impl_register_array(handle, data, count, element_size);
+}
+
+void unregister_primitive_array(uint64_t handle) noexcept {
+    impl_unregister_array(handle);
 }
 
 uint64_t test_libgdx_direct_buffer(uint64_t new_buf_fn, uint64_t get_addr_fn, uint64_t free_fn,
