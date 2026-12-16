@@ -6,7 +6,7 @@ use na_packager::{pack_apk_to_executable, sanitize_filename, PackTargetOs};
 use crate::stub_locator::find_or_build_stub;
 
 pub fn execute(apk_path: &Path, output: Option<&Path>) -> Result<(), String> {
-    let stub_exe = find_or_build_stub()?;
+    let stub_exe = find_or_build_stub(apk_path)?;
     let out_path: PathBuf = match output {
         Some(p) => p.to_path_buf(),
         None => {

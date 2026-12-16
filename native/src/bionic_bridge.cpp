@@ -2,6 +2,7 @@
 #include "na_bionic.hpp"
 #include "na_gles.hpp"
 #include "na_input_audio.hpp"
+#include "na_native.h"
 
 #include <cerrno>
 #include <cmath>
@@ -117,12 +118,14 @@ NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fm
     return shim_android_log_write(prio, tag, fmt);
 }
 
-NA_SYSV_ABI void* shim_dlopen(const char*, int) { return nullptr; }
-NA_SYSV_ABI void* shim_dlsym(void*, const char* name) {
-    return name ? na::bionic::resolve_symbol(name).address : nullptr;
+NA_SYSV_ABI void* shim_dlopen(const char* name, int) { return na_native_dlopen(name); }
+NA_SYSV_ABI void* shim_dlsym(void* handle, const char* name) {
+    if (!name) return nullptr;
+    if (handle) return reinterpret_cast<void*>(na_native_dlsym(handle, name));
+    return na::bionic::resolve_symbol(name).address;
 }
 NA_SYSV_ABI int shim_dlclose(void*) { return 0; }
-NA_SYSV_ABI const char* shim_dlerror() { return "dlopen stub (NativeAPK Etapa 3)"; }
+NA_SYSV_ABI const char* shim_dlerror() { return nullptr; }
 
 NA_SYSV_ABI int shim_pthread_mutex_init(void*, const void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_mutex_lock(void*) { return 0; }

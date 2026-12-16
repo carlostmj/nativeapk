@@ -39,6 +39,17 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         method_name: &str,
         args: &[DalvikValue],
     ) -> HostCallOutcome {
+        if std::env::var_os("NA_TRACE_NATIVE").is_some()
+            && (class_desc.contains("NativeLoader")
+                || (class_desc == "Ljava/lang/System;" && matches!(method_name, "load" | "loadLibrary")))
+        {
+            eprintln!("[na-native] host invoke {class_desc}->{method_name} args={args:?}");
+        }
+        if class_desc == "Lcom/unity3d/player/NativeLoader;" && method_name == "load" {
+            return HostCallOutcome::Handled(DalvikValue::Int(i32::from(
+                self.framework.load_unity_native_libraries(),
+            )));
+        }
         if let HostCallOutcome::Handled(v) = self.framework.handle_invoke(class_desc, method_name, args)
         {
             return HostCallOutcome::Handled(v);

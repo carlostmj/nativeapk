@@ -207,8 +207,11 @@ extern "system" {
         lprc: *mut RECT,
         format: UINT,
     ) -> i32;
+    #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
     fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    #[cfg_attr(target_pointer_width = "32", link_name = "SetClassLongW")]
     fn SetClassLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     fn DestroyIcon(hIcon: HICON) -> BOOL;

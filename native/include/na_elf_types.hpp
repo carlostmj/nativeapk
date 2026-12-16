@@ -53,7 +53,20 @@ enum class DynTag : int64_t {
     StrSz = 10,
     SymEnt = 11,
     JmpRel = 23,
+    Rel = 17,
+    RelSz = 18,
+    RelEnt = 19,
     GnuHash = 0x6ffffef5,
+};
+
+enum class RelocX86 : uint32_t {
+    None = 0,
+    Abs32 = 1,
+    Pc32 = 2,
+    Copy = 5,
+    GlobDat = 6,
+    JumpSlot = 7,
+    Relative = 8,
 };
 
 enum class RelocX64 : uint32_t {
@@ -211,6 +224,11 @@ struct Elf32Sym {
     uint16_t st_shndx;
 };
 
+struct Elf32Rel {
+    uint32_t r_offset;
+    uint32_t r_info;
+};
+
 struct Elf64Shdr {
     uint32_t sh_name;
     uint32_t sh_type;
@@ -237,5 +255,8 @@ constexpr uint32_t elf64_r_sym(uint64_t info) noexcept {
 constexpr uint32_t elf64_r_type(uint64_t info) noexcept {
     return static_cast<uint32_t>(info & 0xFFFFFFFFu);
 }
+
+constexpr uint32_t elf32_r_sym(uint32_t info) noexcept { return info >> 8; }
+constexpr uint32_t elf32_r_type(uint32_t info) noexcept { return info & 0xFFu; }
 
 } // namespace na::elf

@@ -12,9 +12,11 @@ pub use android::{
 };
 pub use ffi::{
     call_jni_onload, clear_input_events, clear_native_assets, exec_arm64_export, find_elf_export,
+    find_registered_native,
     gl_attach_window, gl_begin_frame, gl_blend_func, gl_clear, gl_clear_color, gl_detach_window,
     gl_disable, gl_enable, gl_end_frame, gl_render_frame, gl_viewport, input_queue_count,
-    inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64, load_elf_x86_64_bytes,
+    inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64, load_elf_bytes,
+    load_elf_x86_64_bytes,
     native_asset_count, probe_audio_backend, probe_gpu_opengl, push_key_event, push_motion_event,
     query_native_core, register_native_asset, run_native_activity, smoke_test_libgdx_buffer,
     Arm64AnalysisReport, Arm64ExecReport, AudioBackend, AudioProbeReport, ElfArch,

@@ -273,7 +273,9 @@ extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
     fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
+    fn na_native_register_library(module_id: u32, library_name: *const c_char);
     fn na_native_find_export(module_id: u32, symbol_name: *const c_char) -> u64;
+    fn na_native_find_registered_native(class_name: *const c_char, method_name: *const c_char) -> u64;
     fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
     fn na_native_smoke_test_libgdx(module_id: u32, size_bytes: i32) -> u64;
     fn na_native_probe_gpu() -> NaGpuProbeReportRaw;
@@ -548,7 +550,7 @@ pub fn inspect_elf_bytes(bytes: &[u8]) -> ElfInspectReport {
     }
 }
 
-pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
+pub fn load_elf_bytes(bytes: &[u8]) -> ElfLoadReport {
     let raw = unsafe { na_native_load_elf(bytes.as_ptr(), bytes.len()) };
     ElfLoadReport {
         status: ElfStatus::from_raw(raw.status),
@@ -564,6 +566,17 @@ pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
     }
 }
 
+pub fn register_elf_library(module_id: u32, library_name: &str) {
+    if let Ok(name) = CString::new(library_name) {
+        unsafe { na_native_register_library(module_id, name.as_ptr()) };
+    }
+}
+
+/// Compatibility alias retained for existing x86_64 callers.
+pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
+    load_elf_bytes(bytes)
+}
+
 pub fn find_elf_export(module_id: u32, symbol_name: &str) -> Option<u64> {
     let c_name = CString::new(symbol_name).ok()?;
     let addr = unsafe { na_native_find_export(module_id, c_name.as_ptr()) };
@@ -572,6 +585,17 @@ pub fn find_elf_export(module_id: u32, symbol_name: &str) -> Option<u64> {
     } else {
         Some(addr)
     }
+}
+
+pub fn find_registered_native(class_name: &str, method_name: &str) -> Option<u64> {
+    let class_name = class_name
+        .strip_prefix('L')
+        .and_then(|name| name.strip_suffix(';'))
+        .unwrap_or(class_name);
+    let class_name = CString::new(class_name).ok()?;
+    let method_name = CString::new(method_name).ok()?;
+    let addr = unsafe { na_native_find_registered_native(class_name.as_ptr(), method_name.as_ptr()) };
+    (addr != 0).then_some(addr)
 }
 
 pub fn call_jni_onload(module_id: u32) -> JniCallReport {

@@ -163,6 +163,10 @@ NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len);
 
 /** Localiza um símbolo exportado pelo nome dentro de um módulo ELF carregado. */
 uint64_t na_native_find_export(uint32_t module_id, const char* symbol_name);
+uint64_t na_native_find_registered_native(const char* class_name, const char* method_name);
+void na_native_register_library(uint32_t module_id, const char* library_name);
+void* na_native_dlopen(const char* library_name);
+uint64_t na_native_dlsym(void* handle, const char* symbol_name);
 
 /** Invoca `JNI_OnLoad(JavaVM*, nullptr)` de um módulo ELF carregado com ponte JNI. */
 NaJniCallReport na_native_call_jni_onload(uint32_t module_id);

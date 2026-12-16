@@ -4,7 +4,8 @@ use std::fmt;
 use na_dex::{DalvikValue, HostCallOutcome};
 
 use crate::ffi::{
-    call_jni_onload, find_elf_export, invoke_java_i64_args, load_elf_x86_64_bytes,
+    call_jni_onload, find_elf_export, find_registered_native, invoke_java_i64_args,
+    load_elf_bytes, register_elf_library,
     register_native_primitive_array, unregister_native_primitive_array, ElfStatus,
 };
 
@@ -116,6 +117,63 @@ impl FrameworkState {
         self.available_native_libs = libs;
     }
 
+    pub fn load_unity_native_libraries(&mut self) -> bool {
+        if self.loaded_libraries.iter().any(|name| name == "libunity.so") {
+            return true;
+        }
+        let mut names: Vec<String> = self.available_native_libs.keys().cloned().collect();
+        let order = ["libjs.so", "libmain.so", "libmono.so", "libunity.so", "libadcolony.so"];
+        names.sort_by_key(|name| order.iter().position(|preferred| *preferred == name).unwrap_or(order.len()));
+        let mut unity_loaded = false;
+        for so_name in names {
+            if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                eprintln!("[na-native] loading {so_name}");
+            }
+            let Some(bytes) = self.available_native_libs.get(&so_name) else { continue };
+            let loaded = load_elf_bytes(bytes);
+            if loaded.status != ElfStatus::Ok {
+                self.logs.push(AndroidLogEntry {
+                    level: AndroidLogLevel::Error,
+                    tag: "NativeLoader".into(),
+                    message: format!("Falha ao carregar {so_name}: {}", loaded.status),
+                });
+                return false;
+            }
+            self.loaded_elf_modules.push(loaded.module_id);
+            register_elf_library(loaded.module_id, &so_name);
+            self.loaded_libraries.push(so_name.clone());
+            unity_loaded |= so_name == "libunity.so";
+            if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                eprintln!("[na-native] loaded {so_name} id={} base=0x{:x} size=0x{:x}", loaded.module_id, loaded.mapped_base, loaded.mapped_size);
+            }
+            if loaded.has_jni_onload {
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-native] calling JNI_OnLoad {so_name} at 0x{:x}", loaded.jni_onload_addr);
+                }
+                let jni = call_jni_onload(loaded.module_id);
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-native] JNI_OnLoad {so_name} returned 0x{:x}", jni.return_code);
+                }
+                self.logs.push(AndroidLogEntry {
+                    level: if (0x10001..=0x10006).contains(&jni.return_code) {
+                        AndroidLogLevel::Info
+                    } else {
+                        AndroidLogLevel::Error
+                    },
+                    tag: so_name.clone(),
+                    message: format!(
+                        "JNI_OnLoad ret=0x{:x}, natives={}",
+                        jni.return_code, jni.natives_registered
+                    ),
+                });
+                if !(0x10001..=0x10006).contains(&jni.return_code) {
+                    return false;
+                }
+            }
+        }
+        unity_loaded
+    }
+
     pub fn try_resolve_native_jni(
         &mut self,
         class_desc: &str,
@@ -129,9 +187,14 @@ impl FrameworkState {
             let names: Vec<String> = self.available_native_libs.keys().cloned().collect();
             for so_name in names {
                 if let Some(bytes) = self.available_native_libs.get(&so_name) {
-                    let loaded = load_elf_x86_64_bytes(bytes);
+                    let loaded = load_elf_bytes(bytes);
                     if loaded.status == ElfStatus::Ok {
+                        if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                            eprintln!("[na-native] loaded {so_name} id={} base=0x{:x} size=0x{:x}", loaded.module_id, loaded.mapped_base, loaded.mapped_size);
+                        }
                         self.loaded_elf_modules.push(loaded.module_id);
+                        register_elf_library(loaded.module_id, &so_name);
+                        self.loaded_libraries.push(so_name.clone());
                         if loaded.has_jni_onload {
                             let _ = call_jni_onload(loaded.module_id);
                         }
@@ -140,8 +203,9 @@ impl FrameworkState {
             }
         }
         let symbol = jni_mangle(class_desc, method_name);
+        let registered = find_registered_native(class_desc, method_name);
         for &module_id in &self.loaded_elf_modules {
-            if let Some(addr) = find_elf_export(module_id, &symbol) {
+            if let Some(addr) = find_elf_export(module_id, &symbol).or(registered) {
                 let (jni_receiver, dex_args) = if is_static {
                     (0x1234u64, args)
                 } else {
@@ -222,7 +286,13 @@ impl FrameworkState {
                         .collect();
                     eprintln!("[na-jni] {symbol} module={module_id} args={arg_details:?}");
                 }
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-native] calling {class_desc}->{method_name} at 0x{addr:x} args={dex_args:?}");
+                }
                 let raw_ret = invoke_java_i64_args(addr, jni_receiver, &native_args);
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-native] {class_desc}->{method_name} returned 0x{raw_ret:x}");
+                }
                 for array in array_buffers {
                     match array {
                         PendingJniArray::Long { id, values } => {
@@ -422,13 +492,16 @@ impl FrameworkState {
                     format!("lib{base}.so")
                 };
                 if !raw.is_empty() {
-                    self.loaded_libraries.push(raw.clone());
-                    if let Some(bytes) = self.available_native_libs.get(&so_name) {
-                        let loaded = load_elf_x86_64_bytes(bytes);
-                        if loaded.status == ElfStatus::Ok {
-                            self.loaded_elf_modules.push(loaded.module_id);
-                            if loaded.has_jni_onload {
-                                let _ = call_jni_onload(loaded.module_id);
+                    if !self.loaded_libraries.iter().any(|loaded| loaded == &so_name) {
+                        if let Some(bytes) = self.available_native_libs.get(&so_name) {
+                            let loaded = load_elf_bytes(bytes);
+                            if loaded.status == ElfStatus::Ok {
+                                self.loaded_elf_modules.push(loaded.module_id);
+                                register_elf_library(loaded.module_id, &so_name);
+                                self.loaded_libraries.push(so_name.clone());
+                                if loaded.has_jni_onload {
+                                    let _ = call_jni_onload(loaded.module_id);
+                                }
                             }
                         }
                     }

@@ -1,10 +1,16 @@
 #include "na_jni.hpp"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define NA_SYSV_ABI __attribute__((sysv_abi))
@@ -29,6 +35,7 @@ struct JniRuntimeState {
     std::mutex mu;
     uintptr_t next_handle = 0x1000;
     std::unordered_map<uintptr_t, std::string> classes;
+    std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<uintptr_t, std::string> strings;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
     std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
@@ -45,6 +52,51 @@ void* g_env_vtable[232]{};
 const void* g_java_vm = g_vm_vtable;
 const void* g_jni_env = g_env_vtable;
 std::once_flag g_init_once;
+
+#if defined(_WIN32)
+LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
+    if (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        const uintptr_t fault = info->ExceptionRecord->NumberParameters > 1
+                                    ? static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1])
+                                    : 0;
+#if defined(_M_IX86) || defined(__i386__)
+        const uintptr_t pc = info->ContextRecord ? info->ContextRecord->Eip : 0;
+#else
+        const uintptr_t pc = info->ContextRecord ? info->ContextRecord->Rip : 0;
+#endif
+        std::fprintf(stderr, "[na-native] access violation at pc=0x%zx address=0x%zx\n", pc, fault);
+        HMODULE fault_module = nullptr;
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(pc), &fault_module)) {
+            wchar_t module_path[MAX_PATH]{};
+            ::GetModuleFileNameW(fault_module, module_path, MAX_PATH);
+            std::fwprintf(stderr, L"[na-native] fault module=%ls base=%p\n", module_path, fault_module);
+        }
+        if (info->ContextRecord) {
+            const auto* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Esp);
+            std::fprintf(stderr, "[na-native] fault registers eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx ebp=%08lx esp=%08lx stack=",
+                         static_cast<unsigned long>(info->ContextRecord->Eax),
+                         static_cast<unsigned long>(info->ContextRecord->Ebx),
+                         static_cast<unsigned long>(info->ContextRecord->Ecx),
+                         static_cast<unsigned long>(info->ContextRecord->Edx),
+                         static_cast<unsigned long>(info->ContextRecord->Ebp),
+                         static_cast<unsigned long>(info->ContextRecord->Esp));
+            for (int i = 0; i < 8; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
+            std::fprintf(stderr, "\n");
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void install_native_exception_trace() noexcept {
+    static std::once_flag once;
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        std::call_once(once, [] { ::AddVectoredExceptionHandler(1, trace_native_exception); });
+    }
+}
+#else
+void install_native_exception_trace() noexcept {}
+#endif
 
 // --- Helpers C++ (ABI nativa do host, sem conflito .seh_proc com sysv_abi) ---
 
@@ -119,10 +171,30 @@ const char* impl_get_string_utf_chars(void* jstr) noexcept {
     }
 }
 
-int32_t impl_register_natives(int32_t n_methods) noexcept {
+int32_t impl_register_natives(void* clazz, const void* methods, int32_t n_methods) noexcept {
     try {
         auto& st = state();
         std::lock_guard lock(st.mu);
+        auto class_it = st.classes.find(reinterpret_cast<uintptr_t>(clazz));
+        if (class_it != st.classes.end() && methods && n_methods > 0 && n_methods <= 4096) {
+            struct NativeMethod { const char* name; const char* signature; void* fn; };
+            const auto* entries = static_cast<const NativeMethod*>(methods);
+            for (int32_t i = 0; i < n_methods; ++i) {
+                if (!entries[i].name || !entries[i].fn) continue;
+                size_t name_len = 0;
+                while (name_len < 1024 && entries[i].name[name_len] != '\0') ++name_len;
+                if (name_len == 1024) continue;
+                const std::string name(entries[i].name, name_len);
+                const uintptr_t fn = reinterpret_cast<uintptr_t>(entries[i].fn);
+                st.registered_natives[class_it->second + "#" + name] = fn;
+                if (std::getenv("NA_TRACE_NATIVE") && class_it->second.find("UnityPlayer") != std::string::npos) {
+                    std::fprintf(stderr, "[na-native] registered %s.%s %s at 0x%p\n",
+                                 class_it->second.c_str(), name.c_str(),
+                                 entries[i].signature ? entries[i].signature : "",
+                                 entries[i].fn);
+                }
+            }
+        }
         if (n_methods > 0) {
             st.counters.natives_registered += static_cast<uint32_t>(n_methods);
         }
@@ -228,6 +300,7 @@ NA_SYSV_ABI int32_t vm_destroy(void*) noexcept {
 }
 
 NA_SYSV_ABI int32_t vm_attach(void*, void** p_env, void*) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] AttachCurrentThread out=%p\n", static_cast<void*>(p_env));
     if (p_env) *p_env = const_cast<void*>(static_cast<const void*>(&g_jni_env));
     return static_cast<int32_t>(na::jni::JniResult::Ok);
 }
@@ -237,6 +310,7 @@ NA_SYSV_ABI int32_t vm_detach(void*) noexcept {
 }
 
 NA_SYSV_ABI int32_t vm_get_env(void*, void** p_env, int32_t version) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] GetEnv out=%p version=0x%x\n", static_cast<void*>(p_env), version);
     if (!p_env) return static_cast<int32_t>(na::jni::JniResult::Err);
     if (version > static_cast<int32_t>(na::jni::JniVersion::V1_6)) {
         *p_env = nullptr;
@@ -246,18 +320,37 @@ NA_SYSV_ABI int32_t vm_get_env(void*, void** p_env, int32_t version) noexcept {
     return static_cast<int32_t>(na::jni::JniResult::Ok);
 }
 
-NA_SYSV_ABI intptr_t jni_unimplemented() noexcept { return 0; }
+template <size_t Slot>
+NA_SYSV_ABI intptr_t jni_unimplemented_slot(void*, ...) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        std::fprintf(stderr, "[na-native] unimplemented JNIEnv callsite=%p\n",
+                     __builtin_return_address(0));
+    }
+    return 0;
+}
 NA_SYSV_ABI int32_t jni_get_version(void*) noexcept {
     return static_cast<int32_t>(na::jni::JniVersion::V1_6);
 }
 NA_SYSV_ABI void* jni_find_class(void*, const char* name) noexcept { return impl_find_class(name); }
-NA_SYSV_ABI void* jni_new_global_ref(void*, void* obj) noexcept { return obj; }
+NA_SYSV_ABI void* jni_new_global_ref(void*, void* obj) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] NewGlobalRef object=%p\n", obj);
+    return obj;
+}
 NA_SYSV_ABI void jni_delete_global_ref(void*, void*) noexcept {}
 NA_SYSV_ABI void jni_delete_local_ref(void*, void*) noexcept {}
 NA_SYSV_ABI int32_t jni_push_local_frame(void*, int32_t) noexcept { return 0; }
 NA_SYSV_ABI void* jni_pop_local_frame(void*, void* res) noexcept { return res; }
 NA_SYSV_ABI void* jni_new_local_ref(void*, void* obj) noexcept { return obj; }
 NA_SYSV_ABI uint8_t jni_exception_check(void*) noexcept { return 0; }
+NA_SYSV_ABI int32_t jni_get_java_vm(void*, void** vm) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        std::fprintf(stderr, "[na-native] GetJavaVM out=%p vm=%p\n", static_cast<void*>(vm),
+                     static_cast<void*>(&g_java_vm));
+    }
+    if (!vm) return static_cast<int32_t>(na::jni::JniResult::Err);
+    *vm = const_cast<void*>(static_cast<const void*>(&g_java_vm));
+    return static_cast<int32_t>(na::jni::JniResult::Ok);
+}
 NA_SYSV_ABI void* jni_exception_occurred(void*) noexcept { return nullptr; }
 NA_SYSV_ABI void jni_exception_describe(void*) noexcept {}
 NA_SYSV_ABI void jni_exception_clear(void*) noexcept {}
@@ -280,8 +373,8 @@ NA_SYSV_ABI const char* jni_get_string_utf_chars(void*, void* jstr, uint8_t* is_
 }
 NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcept {}
 
-NA_SYSV_ABI int32_t jni_register_natives(void*, void*, const void*, int32_t n_methods) noexcept {
-    return impl_register_natives(n_methods);
+NA_SYSV_ABI int32_t jni_register_natives(void*, void* clazz, const void* methods, int32_t n_methods) noexcept {
+    return impl_register_natives(clazz, methods, n_methods);
 }
 NA_SYSV_ABI int32_t jni_unregister_natives(void*, void*) noexcept {
     return static_cast<int32_t>(na::jni::JniResult::Ok);
@@ -330,8 +423,8 @@ void init_tables() {
     g_vm_vtable[6] = reinterpret_cast<void*>(&vm_get_env);
     g_vm_vtable[7] = reinterpret_cast<void*>(&vm_attach);
 
-    for (auto& slot : g_env_vtable) {
-        slot = reinterpret_cast<void*>(&jni_unimplemented);
+    for (size_t i = 0; i < std::size(g_env_vtable); ++i) {
+        g_env_vtable[i] = reinterpret_cast<void*>(&jni_unimplemented_slot<0>);
     }
     g_env_vtable[4] = reinterpret_cast<void*>(&jni_get_version);
     g_env_vtable[6] = reinterpret_cast<void*>(&jni_find_class);
@@ -364,6 +457,7 @@ void init_tables() {
     g_env_vtable[215] = reinterpret_cast<void*>(&jni_register_natives);
     g_env_vtable[216] = reinterpret_cast<void*>(&jni_unregister_natives);
     g_env_vtable[228] = reinterpret_cast<void*>(&jni_exception_check);
+    g_env_vtable[219] = reinterpret_cast<void*>(&jni_get_java_vm);
     g_env_vtable[229] = reinterpret_cast<void*>(&jni_new_direct_byte_buffer);
     g_env_vtable[230] = reinterpret_cast<void*>(&jni_get_direct_buffer_address);
     g_env_vtable[231] = reinterpret_cast<void*>(&jni_get_direct_buffer_capacity);
@@ -397,6 +491,7 @@ void reset_counters() noexcept {
 
 int32_t invoke_jni_onload(uint64_t fn_addr) noexcept {
     if (fn_addr == 0) return -1;
+    install_native_exception_trace();
     using JniOnLoadFn = int32_t(NA_SYSV_ABI*)(void* vm, void* reserved);
     auto fn = reinterpret_cast<JniOnLoadFn>(fn_addr);
     return fn(get_java_vm(), nullptr);
@@ -412,6 +507,7 @@ int64_t invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) noexcept {
 int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver, const uint64_t* args,
                              size_t count) noexcept {
     if (fn_addr == 0 || (count != 0 && !args) || count > 8) return 0;
+    install_native_exception_trace();
     using JniVariadicFn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, ...);
     const auto fn = reinterpret_cast<JniVariadicFn>(fn_addr);
     void* jni_receiver = reinterpret_cast<void*>(receiver);
@@ -456,3 +552,16 @@ uint64_t test_libgdx_direct_buffer(uint64_t new_buf_fn, uint64_t get_addr_fn, ui
 }
 
 } // namespace na::jni
+
+extern "C" uint64_t na_native_find_registered_native(const char* class_name,
+                                                        const char* method_name) noexcept {
+    if (!class_name || !method_name) return 0;
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.registered_natives.find(std::string(class_name) + "#" + method_name);
+        return it == st.registered_natives.end() ? 0 : it->second;
+    } catch (...) {
+        return 0;
+    }
+}

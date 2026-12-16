@@ -8,8 +8,13 @@ use na_runtime::{
 };
 
 pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(), String> {
+    let load_abi = if cfg!(target_arch = "x86") {
+        AndroidAbi::X86
+    } else {
+        AndroidAbi::X86_64
+    };
     let filter = if load_x64 && !analyze_arm64 {
-        Some(AndroidAbi::X86_64)
+        Some(load_abi.clone())
     } else if analyze_arm64 && !load_x64 {
         Some(AndroidAbi::Arm64V8a)
     } else {
@@ -17,7 +22,8 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
     };
     let libs = read_apk_native_libs(apk_path, filter.as_ref()).map_err(|e| e.to_string())?;
 
-    println!("=== NativeAPK ELF64 Analyzer & Loader ===");
+    let bitness = if cfg!(target_arch = "x86") { 32 } else { 64 };
+    println!("=== NativeAPK ELF{bitness} Analyzer & Loader ===");
     println!("Arquivo: {} ({} lib(s) encontradas)", apk_path.display(), libs.len());
 
     for (abi, name, bytes) in libs {
@@ -56,8 +62,7 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
             );
         }
 
-        if load_x64 && (abi == AndroidAbi::X86_64 || (analyze_arm64 && abi == AndroidAbi::Arm64V8a))
-            && insp.status == ElfStatus::Ok
+        if load_x64 && abi == load_abi && insp.status == ElfStatus::Ok
         {
             let loaded = load_elf_x86_64_bytes(&bytes);
             println!(
@@ -73,7 +78,7 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
                 loaded.jni_onload_addr
             );
 
-            if abi == AndroidAbi::X86_64 && loaded.status == ElfStatus::Ok && loaded.has_jni_onload {
+            if loaded.status == ElfStatus::Ok && loaded.has_jni_onload {
                 let jni = call_jni_onload(loaded.module_id);
                 println!(
                     "      [JNI_OnLoad] ret=0x{:x} | classes={} | fields={} | methods={} | natives_registered={}",
