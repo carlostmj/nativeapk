@@ -199,6 +199,26 @@ pub fn read_apk_native_libs(
     Ok(out)
 }
 
+/// Extrai os arquivos dentro de `assets/` de um `.apk` (chave relativa sem prefixo `assets/`).
+pub fn read_apk_assets(path: impl AsRef<Path>) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut out = Vec::new();
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        if let Some(rel) = entry.name().strip_prefix("assets/").map(str::to_string) {
+            if !entry.is_dir() && !rel.is_empty() {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                out.push((rel, buf));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 fn is_top_level_dex(name: &str) -> bool {
     !name.contains('/') && name.starts_with("classes") && name.ends_with(".dex")
 }

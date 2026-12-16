@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use na_apk::{inspect_apk_file, read_apk_dex_blobs, read_apk_native_libs, AndroidAbi};
+use na_apk::{
+    inspect_apk_file, read_apk_assets, read_apk_dex_blobs, read_apk_native_libs, AndroidAbi,
+};
 use na_dex::DexFile;
-use na_runtime::{run_activity_on_create_with_libs, RenderedUiElement};
+use na_runtime::{
+    clear_native_assets, native_asset_count, register_native_asset,
+    run_activity_on_create_with_context, AppContextMeta, RenderedUiElement,
+};
 
 pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
     let meta = inspect_apk_file(apk_path).map_err(|e| e.to_string())?;
@@ -53,14 +58,40 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
 
         if run_vm {
             println!("--- Executando {main_act}.onCreate na Mini VM Dalvik ---");
+            clear_native_assets();
+            if let Ok(assets) = read_apk_assets(apk_path) {
+                for (rel, bytes) in assets {
+                    register_native_asset(&rel, &bytes);
+                }
+            }
             let libs: BTreeMap<String, Vec<u8>> =
                 read_apk_native_libs(apk_path, Some(&AndroidAbi::X86_64))
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(_, name, bytes)| (name, bytes))
                     .collect();
-            let report = run_activity_on_create_with_libs(&parsed_dexes, main_act, libs);
-            println!("Executado: {} | Instruções: {}", report.executed, report.instructions_executed);
+            let app_meta = AppContextMeta {
+                package_name: meta.manifest.package_name.clone(),
+                version_name: meta
+                    .manifest
+                    .version_name
+                    .clone()
+                    .unwrap_or_else(|| "1.0.0".into()),
+                version_code: meta.manifest.version_code.unwrap_or(1) as i32,
+            };
+            let report = run_activity_on_create_with_context(
+                &parsed_dexes,
+                main_act,
+                libs,
+                app_meta,
+            );
+            println!(
+                "Executado: {} | Instruções: {} | Assets AAssetManager: {} | GLSurfaceView: {}",
+                report.executed,
+                report.instructions_executed,
+                native_asset_count(),
+                report.gl_surface_requested
+            );
             if !report.loaded_elf_modules.is_empty() {
                 println!(
                     "Libs carregadas via System.loadLibrary: {:?} (ELF IDs: {:?})",

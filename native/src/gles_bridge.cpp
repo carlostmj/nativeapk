@@ -175,6 +175,49 @@ NA_SYSV_ABI void shim_gl_draw_elements(
 #endif
 }
 
+NA_SYSV_ABI void shim_gl_gen_textures(int32_t n, uint32_t* textures) {
+#if defined(_WIN32)
+    glGenTextures(n, textures);
+#else
+    (void)n; (void)textures;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_bind_texture(uint32_t target, uint32_t texture) {
+#if defined(_WIN32)
+    glBindTexture(target, texture);
+#else
+    (void)target; (void)texture;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_tex_image_2d(
+    uint32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height,
+    int32_t border, uint32_t format, uint32_t type, const void* data) {
+#if defined(_WIN32)
+    glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+#else
+    (void)target; (void)level; (void)internalformat; (void)width; (void)height;
+    (void)border; (void)format; (void)type; (void)data;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_tex_parameteri(uint32_t target, uint32_t pname, int32_t param) {
+#if defined(_WIN32)
+    glTexParameteri(target, pname, param);
+#else
+    (void)target; (void)pname; (void)param;
+#endif
+}
+
+NA_SYSV_ABI void shim_gl_delete_textures(int32_t n, const uint32_t* textures) {
+#if defined(_WIN32)
+    glDeleteTextures(n, textures);
+#else
+    (void)n; (void)textures;
+#endif
+}
+
 // --- EGL Shims ---
 NA_SYSV_ABI void* shim_egl_get_display(void*) { return reinterpret_cast<void*>(1); }
 NA_SYSV_ABI uint32_t shim_egl_initialize(void*, int32_t* maj, int32_t* min) {
@@ -221,6 +264,11 @@ const GlesEntry kGlesTable[] = {
     {"glGetIntegerv", reinterpret_cast<void*>(&shim_gl_get_integerv)},
     {"glDrawArrays", reinterpret_cast<void*>(&shim_gl_draw_arrays)},
     {"glDrawElements", reinterpret_cast<void*>(&shim_gl_draw_elements)},
+    {"glGenTextures", reinterpret_cast<void*>(&shim_gl_gen_textures)},
+    {"glBindTexture", reinterpret_cast<void*>(&shim_gl_bind_texture)},
+    {"glTexImage2D", reinterpret_cast<void*>(&shim_gl_tex_image_2d)},
+    {"glTexParameteri", reinterpret_cast<void*>(&shim_gl_tex_parameteri)},
+    {"glDeleteTextures", reinterpret_cast<void*>(&shim_gl_delete_textures)},
     {"eglGetDisplay", reinterpret_cast<void*>(&shim_egl_get_display)},
     {"eglInitialize", reinterpret_cast<void*>(&shim_egl_initialize)},
     {"eglChooseConfig", reinterpret_cast<void*>(&shim_egl_choose_config)},
@@ -267,6 +315,13 @@ void* resolve_gles_symbol(const char* name) noexcept {
             return e.addr;
         }
     }
+#if defined(_WIN32)
+    if (sv.rfind("gl", 0) == 0) {
+        if (void* ext = reinterpret_cast<void*>(wglGetProcAddress(name))) {
+            return ext;
+        }
+    }
+#endif
     return nullptr;
 }
 

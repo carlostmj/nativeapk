@@ -270,6 +270,10 @@ extern "C" {
     fn na_native_gl_attach_window(native_hwnd: *mut c_void) -> u8;
     fn na_native_gl_render_frame(width: i32, height: i32, phase_rad: f32);
     fn na_native_gl_detach_window();
+    fn na_native_register_asset(path: *const c_char, data: *const u8, len: usize);
+    fn na_native_clear_assets();
+    fn na_native_asset_count() -> u32;
+    fn na_native_invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64;
     fn na_native_inspect_arm64_elf(data: *const u8, len: usize) -> NaArm64AnalysisReportRaw;
 }
 
@@ -453,6 +457,24 @@ pub fn gl_render_frame(width: i32, height: i32, phase_rad: f32) {
 
 pub fn gl_detach_window() {
     unsafe { na_native_gl_detach_window() }
+}
+
+pub fn register_native_asset(path: &str, bytes: &[u8]) {
+    if let Ok(c_path) = CString::new(path) {
+        unsafe { na_native_register_asset(c_path.as_ptr(), bytes.as_ptr(), bytes.len()) }
+    }
+}
+
+pub fn clear_native_assets() {
+    unsafe { na_native_clear_assets() }
+}
+
+pub fn native_asset_count() -> u32 {
+    unsafe { na_native_asset_count() }
+}
+
+pub fn invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64 {
+    unsafe { na_native_invoke_java_i64(fn_addr, arg0, arg1) }
 }
 
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {

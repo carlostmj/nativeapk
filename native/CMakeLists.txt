@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(na_native STATIC
     src/platform_detect.cpp
+    src/asset_bridge.cpp
     src/bionic_bridge.cpp
     src/jni_bridge.cpp
     src/gles_bridge.cpp

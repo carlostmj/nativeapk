@@ -305,6 +305,13 @@ int32_t invoke_jni_onload(uint64_t fn_addr) noexcept {
     return fn(get_java_vm(), nullptr);
 }
 
+int64_t invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) noexcept {
+    if (fn_addr == 0) return 0;
+    using JavaI64Fn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, int64_t a0, int64_t a1);
+    void* dummy_cls = reinterpret_cast<void*>(0x1234);
+    return reinterpret_cast<JavaI64Fn>(fn_addr)(get_jni_env(), dummy_cls, arg0, arg1);
+}
+
 uint64_t test_libgdx_direct_buffer(uint64_t new_buf_fn, uint64_t get_addr_fn, uint64_t free_fn,
                                    int32_t size_bytes) noexcept {
     if (!new_buf_fn || !get_addr_fn || !free_fn || size_bytes <= 0) return 0;

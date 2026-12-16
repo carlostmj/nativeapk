@@ -142,6 +142,18 @@ void na_native_gl_render_frame(int32_t width, int32_t height, float phase_rad);
 /** Libera o contexto OpenGL anexado à janela. */
 void na_native_gl_detach_window(void);
 
+/** Registra um arquivo de `assets/` em memória para leitura via `AAssetManager_*`. */
+void na_native_register_asset(const char* path, const uint8_t* data, size_t len);
+
+/** Limpa os assets registrados em memória. */
+void na_native_clear_assets(void);
+
+/** Retorna o total de assets registrados em memória. */
+uint32_t na_native_asset_count(void);
+
+/** Invoca uma função JNI `Java_*` simples recebendo `(JNIEnv*, jclass, int64, int64)` em ABI SysV. */
+int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1);
+
 /** Decodifica segmentos executáveis de um ELF64 `arm64-v8a` e contabiliza instruções. */
 NaArm64AnalysisReport na_native_inspect_arm64_elf(const uint8_t* data, size_t len);
 

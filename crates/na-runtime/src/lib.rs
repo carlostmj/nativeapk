@@ -5,16 +5,17 @@ pub mod android;
 pub mod ffi;
 
 pub use android::{
-    run_activity_on_create, run_activity_on_create_with_libs, ActivityLaunchReport,
-    AndroidFrameworkBridge, AndroidLogEntry, AndroidLogLevel, FrameworkClass, JdkClass,
-    RenderedUiElement,
+    run_activity_on_create, run_activity_on_create_with_context, run_activity_on_create_with_libs,
+    ActivityLaunchReport, AndroidFrameworkBridge, AndroidLogEntry, AndroidLogLevel, AppContextMeta,
+    ContextClass, FrameworkClass, JdkClass, RenderedUiElement,
 };
 pub use ffi::{
-    call_jni_onload, find_elf_export, gl_attach_window, gl_detach_window, gl_render_frame,
-    inspect_arm64_elf_bytes, inspect_elf_bytes, load_elf_x86_64_bytes, probe_gpu_opengl,
-    query_native_core, smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch, ElfInspectReport,
-    ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs, JniCallReport,
-    NativeCoreInfo, SubsystemState,
+    call_jni_onload, clear_native_assets, find_elf_export, gl_attach_window, gl_detach_window,
+    gl_render_frame, inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64,
+    load_elf_x86_64_bytes, native_asset_count, probe_gpu_opengl, query_native_core,
+    register_native_asset, smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch,
+    ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs,
+    JniCallReport, NativeCoreInfo, SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,5 +152,14 @@ mod tests {
 
         assert_eq!(bridge.framework.loaded_libraries, vec!["demo"]);
         assert_eq!(bridge.framework.loaded_elf_modules.len(), 1);
+    }
+
+    #[test]
+    fn registers_and_counts_assets_in_native_manager() {
+        clear_native_assets();
+        register_native_asset("shaders/main.vert", b"void main(){}");
+        assert_eq!(native_asset_count(), 1);
+        clear_native_assets();
+        assert_eq!(native_asset_count(), 0);
     }
 }

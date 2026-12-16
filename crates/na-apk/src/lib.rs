@@ -13,8 +13,8 @@ pub use arsc::{resolve_resource_string, ResourceId};
 pub use axml::{parse_manifest, AxmlError, ManifestInfo};
 pub use error::ApkError;
 pub use inspector::{
-    inspect_apk_bytes, inspect_apk_file, read_apk_dex_blobs, read_apk_dex_blobs_from_bytes,
-    read_apk_native_libs, ApkEntryKind, ApkMetadata,
+    inspect_apk_bytes, inspect_apk_file, read_apk_assets, read_apk_dex_blobs,
+    read_apk_dex_blobs_from_bytes, read_apk_native_libs, ApkEntryKind, ApkMetadata,
 };
 pub use string_pool::ResChunkType;
 

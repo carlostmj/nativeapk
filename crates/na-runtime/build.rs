@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../native/src/na_native.cpp");
     println!("cargo:rerun-if-changed=../../native/src/platform_detect.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/asset_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/bionic_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/jni_bridge.cpp");
     println!("cargo:rerun-if-changed=../../native/src/gles_bridge.cpp");
@@ -8,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/src/elf_loader.cpp");
     println!("cargo:rerun-if-changed=../../native/include/na_native.h");
     println!("cargo:rerun-if-changed=../../native/include/na_elf_types.hpp");
+    println!("cargo:rerun-if-changed=../../native/include/na_assets.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_bionic.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_jni.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_gles.hpp");
@@ -18,6 +20,7 @@ fn main() {
         .std("c++20")
         .include("../../native/include")
         .file("../../native/src/platform_detect.cpp")
+        .file("../../native/src/asset_bridge.cpp")
         .file("../../native/src/bionic_bridge.cpp")
         .file("../../native/src/jni_bridge.cpp")
         .file("../../native/src/gles_bridge.cpp")

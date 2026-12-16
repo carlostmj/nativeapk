@@ -26,6 +26,21 @@ pub enum IntBinOp {
     Mul,
     Div,
     Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpKind {
+    FloatLt,
+    FloatGt,
+    DoubleLt,
+    DoubleGt,
+    Long,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +102,13 @@ pub enum DalvikOpcode {
     ArrayLength,
     NewInstance,
     NewArray,
+    FillArrayData,
     Throw,
     Goto,
     Goto16,
+    PackedSwitch,
+    SparseSwitch,
+    Cmp(CmpKind),
     IfTest(BranchCond),
     IfTestZero(BranchCond),
     Aget(u8),
@@ -103,6 +122,7 @@ pub enum DalvikOpcode {
     Unary(UnaryOp),
     IntBin(IntBinOp),
     IntBin2Addr(IntBinOp),
+    FloatBin(FloatBinOp),
     FloatBin2Addr(FloatBinOp),
     IntLit16(IntBinOp),
     IntLit8(IntBinOp),
@@ -145,9 +165,17 @@ impl DalvikOpcode {
             0x21 => Self::ArrayLength,
             0x22 => Self::NewInstance,
             0x23 => Self::NewArray,
+            0x26 => Self::FillArrayData,
             0x27 => Self::Throw,
             0x28 => Self::Goto,
             0x29 => Self::Goto16,
+            0x2b => Self::PackedSwitch,
+            0x2c => Self::SparseSwitch,
+            0x2d => Self::Cmp(CmpKind::FloatLt),
+            0x2e => Self::Cmp(CmpKind::FloatGt),
+            0x2f => Self::Cmp(CmpKind::DoubleLt),
+            0x30 => Self::Cmp(CmpKind::DoubleGt),
+            0x31 => Self::Cmp(CmpKind::Long),
             0x32 => Self::IfTest(BranchCond::Eq),
             0x33 => Self::IfTest(BranchCond::Ne),
             0x34 => Self::IfTest(BranchCond::Lt),
@@ -191,12 +219,30 @@ impl DalvikOpcode {
             0x92 => Self::IntBin(IntBinOp::Mul),
             0x93 => Self::IntBin(IntBinOp::Div),
             0x94 => Self::IntBin(IntBinOp::Rem),
+            0x95 => Self::IntBin(IntBinOp::And),
+            0x96 => Self::IntBin(IntBinOp::Or),
+            0x97 => Self::IntBin(IntBinOp::Xor),
+            0x98 => Self::IntBin(IntBinOp::Shl),
+            0x99 => Self::IntBin(IntBinOp::Shr),
+            0x9a => Self::IntBin(IntBinOp::Ushr),
+            0x9b..=0xa5 => Self::IntBin(IntBinOp::Add), // long ops
+            0xa6 | 0xab => Self::FloatBin(FloatBinOp::Add),
+            0xa7 | 0xac => Self::FloatBin(FloatBinOp::Sub),
+            0xa8 | 0xad => Self::FloatBin(FloatBinOp::Mul),
+            0xa9 | 0xae => Self::FloatBin(FloatBinOp::Div),
+            0xaa | 0xaf => Self::FloatBin(FloatBinOp::Rem),
             0xb0 => Self::IntBin2Addr(IntBinOp::Add),
             0xb1 => Self::IntBin2Addr(IntBinOp::Sub),
             0xb2 => Self::IntBin2Addr(IntBinOp::Mul),
             0xb3 => Self::IntBin2Addr(IntBinOp::Div),
             0xb4 => Self::IntBin2Addr(IntBinOp::Rem),
-            0xb5..=0xc5 => Self::IntBin2Addr(IntBinOp::Add), // long/logic/shift 2addr
+            0xb5 => Self::IntBin2Addr(IntBinOp::And),
+            0xb6 => Self::IntBin2Addr(IntBinOp::Or),
+            0xb7 => Self::IntBin2Addr(IntBinOp::Xor),
+            0xb8 => Self::IntBin2Addr(IntBinOp::Shl),
+            0xb9 => Self::IntBin2Addr(IntBinOp::Shr),
+            0xba => Self::IntBin2Addr(IntBinOp::Ushr),
+            0xbb..=0xc5 => Self::IntBin2Addr(IntBinOp::Add), // long 2addr
             0xc6 | 0xcb => Self::FloatBin2Addr(FloatBinOp::Add),
             0xc7 | 0xcc => Self::FloatBin2Addr(FloatBinOp::Sub),
             0xc8 | 0xcd => Self::FloatBin2Addr(FloatBinOp::Mul),
@@ -205,9 +251,22 @@ impl DalvikOpcode {
             0xd0 => Self::IntLit16(IntBinOp::Add),
             0xd1 => Self::IntLit16(IntBinOp::Sub),
             0xd2 => Self::IntLit16(IntBinOp::Mul),
+            0xd3 => Self::IntLit16(IntBinOp::Div),
+            0xd4 => Self::IntLit16(IntBinOp::Rem),
+            0xd5 => Self::IntLit16(IntBinOp::And),
+            0xd6 => Self::IntLit16(IntBinOp::Or),
+            0xd7 => Self::IntLit16(IntBinOp::Xor),
             0xd8 => Self::IntLit8(IntBinOp::Add),
             0xd9 => Self::IntLit8(IntBinOp::Sub),
             0xda => Self::IntLit8(IntBinOp::Mul),
+            0xdb => Self::IntLit8(IntBinOp::Div),
+            0xdc => Self::IntLit8(IntBinOp::Rem),
+            0xdd => Self::IntLit8(IntBinOp::And),
+            0xde => Self::IntLit8(IntBinOp::Or),
+            0xdf => Self::IntLit8(IntBinOp::Xor),
+            0xe0 => Self::IntLit8(IntBinOp::Shl),
+            0xe1 => Self::IntLit8(IntBinOp::Shr),
+            0xe2 => Self::IntLit8(IntBinOp::Ushr),
             other => Self::Unsupported(other),
         }
     }
@@ -231,6 +290,7 @@ pub enum DalvikInstruction {
     ArrayLength { dst: u16, arr: u16 },
     NewInstance { dst: u16, type_idx: u16 },
     NewArray { dst: u16, len_reg: u16, type_idx: u16 },
+    Cmp { kind: CmpKind, dst: u16, lhs: u16, rhs: u16 },
     Throw { reg: u16 },
     Goto { offset: i32 },
     IfTest { cond: BranchCond, a: u16, b: u16, offset: i32 },
@@ -432,6 +492,22 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
                 2,
             ))
         }
+        DalvikOpcode::FillArrayData | DalvikOpcode::PackedSwitch | DalvikOpcode::SparseSwitch => {
+            // 31t: 3 units (ignora tabela em execução simplificada)
+            Ok((DalvikInstruction::Nop, 3))
+        }
+        DalvikOpcode::Cmp(kind) => {
+            let u1 = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("cmp 23x"))?;
+            Ok((
+                DalvikInstruction::Cmp {
+                    kind,
+                    dst: hi_byte,
+                    lhs: u1 & 0xFF,
+                    rhs: (u1 >> 8) & 0xFF,
+                },
+                2,
+            ))
+        }
         DalvikOpcode::Throw => Ok((DalvikInstruction::Throw { reg: hi_byte }, 1)),
         DalvikOpcode::Goto => Ok((
             DalvikInstruction::Goto {
@@ -582,6 +658,18 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
             let u1 = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("23x"))?;
             Ok((
                 DalvikInstruction::IntBin {
+                    op,
+                    dst: hi_byte,
+                    lhs: u1 & 0xFF,
+                    rhs: (u1 >> 8) & 0xFF,
+                },
+                2,
+            ))
+        }
+        DalvikOpcode::FloatBin(op) => {
+            let u1 = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("23x float"))?;
+            Ok((
+                DalvikInstruction::FloatBin {
                     op,
                     dst: hi_byte,
                     lhs: u1 & 0xFF,

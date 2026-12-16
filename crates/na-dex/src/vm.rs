@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use crate::error::DexError;
 use crate::file::{DexEncodedMethod, DexFile};
 use crate::opcode::{
-    decode_instruction, BranchCond, DalvikInstruction, FloatBinOp, IntBinOp, InvokeKind, UnaryOp,
+    decode_instruction, BranchCond, CmpKind, DalvikInstruction, FloatBinOp, IntBinOp, InvokeKind,
+    UnaryOp,
 };
 
 /// Valor em tempo de execução dentro da mini VM Dalvik.
@@ -201,6 +202,21 @@ impl DalvikVm {
                             .cloned()
                             .unwrap_or_else(|| "Ljava/lang/Object;".into());
                         regs[dst as usize] = self.alloc_object(cls);
+                    }
+                    DalvikInstruction::Cmp { kind, dst, lhs, rhs } => {
+                        let v = match kind {
+                            CmpKind::Long => {
+                                let a = regs[lhs as usize].as_int() as i64;
+                                let b = regs[rhs as usize].as_int() as i64;
+                                a.cmp(&b) as i32
+                            }
+                            CmpKind::FloatLt | CmpKind::DoubleLt | CmpKind::FloatGt | CmpKind::DoubleGt => {
+                                let a = as_float(&regs[lhs as usize]);
+                                let b = as_float(&regs[rhs as usize]);
+                                if a < b { -1 } else if a > b { 1 } else { 0 }
+                            }
+                        };
+                        regs[dst as usize] = DalvikValue::Int(v);
                     }
                     DalvikInstruction::Throw { reg } => {
                         let exc = regs.get(reg as usize).cloned().unwrap_or(DalvikValue::Null);
@@ -478,5 +494,11 @@ fn eval_int_bin(op: IntBinOp, a: i32, b: i32) -> Result<i32, DexError> {
         IntBinOp::Rem => a
             .checked_rem(b)
             .ok_or_else(|| DexError::ExecutionError("resto por zero".into())),
+        IntBinOp::And => Ok(a & b),
+        IntBinOp::Or => Ok(a | b),
+        IntBinOp::Xor => Ok(a ^ b),
+        IntBinOp::Shl => Ok(a.wrapping_shl(b as u32)),
+        IntBinOp::Shr => Ok(a.wrapping_shr(b as u32)),
+        IntBinOp::Ushr => Ok(((a as u32).wrapping_shr(b as u32)) as i32),
     }
 }

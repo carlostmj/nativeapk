@@ -1,4 +1,5 @@
 pub mod collections;
+pub mod context;
 pub mod framework;
 
 use std::collections::BTreeMap;
@@ -8,6 +9,7 @@ use na_dex::{
 };
 
 pub use collections::{JdkClass, JdkStore};
+pub use context::{AppContextMeta, ContextClass, ContextState};
 pub use framework::{
     AndroidLogEntry, AndroidLogLevel, FrameworkClass, FrameworkState, RenderedUiElement,
 };
@@ -16,6 +18,7 @@ pub use framework::{
 pub struct AndroidFrameworkBridge {
     pub framework: FrameworkState,
     pub jdk: JdkStore,
+    pub context: ContextState,
 }
 
 impl AndroidFrameworkBridge {
@@ -36,24 +39,25 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         method_name: &str,
         args: &[DalvikValue],
     ) -> HostCallOutcome {
-        match self.framework.handle_invoke(class_desc, method_name, args) {
-            HostCallOutcome::Unhandled => match self.jdk.handle_invoke(class_desc, method_name, args) {
-                HostCallOutcome::Unhandled => {
-                    if let Some((mod_id, addr, sym)) =
-                        self.framework.try_resolve_native_jni(class_desc, method_name)
-                    {
-                        self.framework
-                            .resolved_jni_exports
-                            .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x})"));
-                        HostCallOutcome::Handled(DalvikValue::Void)
-                    } else {
-                        HostCallOutcome::Unhandled
-                    }
-                }
-                handled => handled,
-            },
-            handled => handled,
+        if let HostCallOutcome::Handled(v) = self.framework.handle_invoke(class_desc, method_name, args)
+        {
+            return HostCallOutcome::Handled(v);
         }
+        if let HostCallOutcome::Handled(v) = self.context.handle_invoke(class_desc, method_name) {
+            return HostCallOutcome::Handled(v);
+        }
+        if let HostCallOutcome::Handled(v) = self.jdk.handle_invoke(class_desc, method_name, args) {
+            return HostCallOutcome::Handled(v);
+        }
+        if let Some((mod_id, addr, sym)) =
+            self.framework.try_resolve_native_jni(class_desc, method_name)
+        {
+            self.framework
+                .resolved_jni_exports
+                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x})"));
+            return HostCallOutcome::Handled(DalvikValue::Void);
+        }
+        HostCallOutcome::Unhandled
     }
 }
 
@@ -67,20 +71,41 @@ pub struct ActivityLaunchReport {
     pub loaded_libraries: Vec<String>,
     pub loaded_elf_modules: Vec<u32>,
     pub resolved_jni_exports: Vec<String>,
+    pub gl_surface_requested: bool,
     pub unhandled_calls: Vec<String>,
     pub error: Option<String>,
 }
 
 /// Tenta instanciar `main_activity` e executar `onCreate(null)` nos `DexFile` fornecidos.
 pub fn run_activity_on_create(dex_files: &[DexFile], main_activity: &str) -> ActivityLaunchReport {
-    run_activity_on_create_with_libs(dex_files, main_activity, BTreeMap::new())
+    run_activity_on_create_with_context(
+        dex_files,
+        main_activity,
+        BTreeMap::new(),
+        AppContextMeta::default(),
+    )
 }
 
-/// Executa `onCreate(null)` permitindo que `System.loadLibrary` carregue `.so` `x86_64` do APK.
+/// Compatibilidade com chamadas existentes passando bibliotecas nativas `x86_64`.
 pub fn run_activity_on_create_with_libs(
     dex_files: &[DexFile],
     main_activity: &str,
     native_libs: BTreeMap<String, Vec<u8>>,
+) -> ActivityLaunchReport {
+    run_activity_on_create_with_context(
+        dex_files,
+        main_activity,
+        native_libs,
+        AppContextMeta::default(),
+    )
+}
+
+/// Executa `onCreate(null)` com contexto real do APK e bibliotecas nativas `x86_64`.
+pub fn run_activity_on_create_with_context(
+    dex_files: &[DexFile],
+    main_activity: &str,
+    native_libs: BTreeMap<String, Vec<u8>>,
+    app_meta: AppContextMeta,
 ) -> ActivityLaunchReport {
     let mut report = ActivityLaunchReport {
         main_activity: main_activity.to_string(),
@@ -94,6 +119,7 @@ pub fn run_activity_on_create_with_libs(
         let mut vm = DalvikVm::default();
         let mut bridge = AndroidFrameworkBridge::default();
         bridge.framework.set_available_native_libs(native_libs);
+        bridge.context.meta = app_meta;
         let mut trace = VmExecutionTrace::default();
 
         let activity_obj = vm.alloc_object(DexFile::to_descriptor(main_activity));
@@ -133,6 +159,7 @@ pub fn run_activity_on_create_with_libs(
         report.loaded_libraries = bridge.framework.loaded_libraries;
         report.loaded_elf_modules = bridge.framework.loaded_elf_modules;
         report.resolved_jni_exports = bridge.framework.resolved_jni_exports;
+        report.gl_surface_requested = bridge.context.gl_surface_requested;
         report.unhandled_calls = trace.unhandled_calls;
         return report;
     }

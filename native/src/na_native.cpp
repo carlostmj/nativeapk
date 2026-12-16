@@ -1,4 +1,6 @@
+#include "na_assets.hpp"
 #include "na_gles.hpp"
+#include "na_jni.hpp"
 #include "na_native.h"
 
 namespace na::platform {
@@ -42,4 +44,20 @@ extern "C" void na_native_gl_render_frame(int32_t width, int32_t height, float p
 
 extern "C" void na_native_gl_detach_window(void) {
     na::gles::detach_window_surface();
+}
+
+extern "C" void na_native_register_asset(const char* path, const uint8_t* data, size_t len) {
+    na::assets::register_asset(path, data, len);
+}
+
+extern "C" void na_native_clear_assets(void) {
+    na::assets::clear_assets();
+}
+
+extern "C" uint32_t na_native_asset_count(void) {
+    return na::assets::asset_count();
+}
+
+extern "C" int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) {
+    return na::jni::invoke_java_i64(fn_addr, arg0, arg1);
 }
