@@ -180,7 +180,22 @@ pub fn read_apk_native_libs(
     filter_abi: Option<&AndroidAbi>,
 ) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
     let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
+    read_apk_native_libs_reader(file, filter_abi)
+}
+
+/// Extrai bibliotecas nativas (`.so`) de um `.apk` em memória.
+pub fn read_apk_native_libs_from_bytes(
+    bytes: &[u8],
+    filter_abi: Option<&AndroidAbi>,
+) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
+    read_apk_native_libs_reader(Cursor::new(bytes), filter_abi)
+}
+
+fn read_apk_native_libs_reader<R: Read + Seek>(
+    reader: R,
+    filter_abi: Option<&AndroidAbi>,
+) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
+    let mut archive = ZipArchive::new(reader)?;
     let mut out = Vec::new();
 
     for idx in 0..archive.len() {
@@ -202,7 +217,16 @@ pub fn read_apk_native_libs(
 /// Extrai os arquivos dentro de `assets/` de um `.apk` (chave relativa sem prefixo `assets/`).
 pub fn read_apk_assets(path: impl AsRef<Path>) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
     let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
+    read_apk_assets_reader(file)
+}
+
+/// Extrai os arquivos dentro de `assets/` de um `.apk` em memória.
+pub fn read_apk_assets_from_bytes(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    read_apk_assets_reader(Cursor::new(bytes))
+}
+
+fn read_apk_assets_reader<R: Read + Seek>(reader: R) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    let mut archive = ZipArchive::new(reader)?;
     let mut out = Vec::new();
 
     for idx in 0..archive.len() {

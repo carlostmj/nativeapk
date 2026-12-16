@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DexError;
 use crate::file::{DexEncodedMethod, DexFile};
@@ -24,6 +24,14 @@ impl DalvikValue {
         match self {
             Self::Int(v) => *v,
             Self::Long(v) => *v as i32,
+            _ => 0,
+        }
+    }
+
+    pub fn as_long(&self) -> i64 {
+        match self {
+            Self::Long(v) => *v,
+            Self::Int(v) => *v as i64,
             _ => 0,
         }
     }
@@ -57,18 +65,32 @@ pub trait DalvikHostBridge {
         method_name: &str,
         args: &[DalvikValue],
     ) -> HostCallOutcome;
+
+    fn on_invoke_with_arrays(
+        &mut self,
+        kind: InvokeKind,
+        class_desc: &str,
+        method_name: &str,
+        args: &[DalvikValue],
+        _arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
+    ) -> HostCallOutcome {
+        self.on_invoke(kind, class_desc, method_name, args)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct VmExecutionTrace {
     pub instructions_executed: usize,
     pub unhandled_calls: Vec<String>,
+    pub recent_calls: Vec<String>,
 }
 
 pub struct DalvikVm {
     next_object_id: u32,
     instance_fields: BTreeMap<(u32, String), DalvikValue>,
     static_fields: BTreeMap<String, DalvikValue>,
+    arrays: BTreeMap<u32, Vec<DalvikValue>>,
+    initialized_classes: BTreeSet<String>,
     pub max_steps: usize,
 }
 
@@ -78,12 +100,19 @@ impl Default for DalvikVm {
             next_object_id: 1,
             instance_fields: BTreeMap::new(),
             static_fields: BTreeMap::new(),
+            arrays: BTreeMap::new(),
+            initialized_classes: BTreeSet::new(),
             max_steps: 50_000,
         }
     }
 }
 
 impl DalvikVm {
+    pub fn set_static_field(&mut self, class_desc: &str, field_name: &str, val: DalvikValue) {
+        self.static_fields
+            .insert(format!("{class_desc}->{field_name}"), val);
+    }
+
     pub fn alloc_object(&mut self, class_name: impl Into<String>) -> DalvikValue {
         let id = self.next_object_id;
         self.next_object_id += 1;
@@ -191,23 +220,50 @@ impl DalvikVm {
                             !matches!(regs[obj as usize], DalvikValue::Null | DalvikValue::Void);
                         regs[dst as usize] = DalvikValue::Int(i32::from(is_obj));
                     }
-                    DalvikInstruction::ArrayLength { dst, .. } => {
-                        regs[dst as usize] = DalvikValue::Int(0);
+                    DalvikInstruction::ArrayLength { dst, arr } => {
+                        let len = match &regs[arr as usize] {
+                            DalvikValue::Object { id, .. } => {
+                                self.arrays.get(id).map(|v| v.len() as i32).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        regs[dst as usize] = DalvikValue::Int(len);
                     }
-                    DalvikInstruction::NewInstance { dst, type_idx }
-                    | DalvikInstruction::NewArray { dst, type_idx, .. } => {
+                    DalvikInstruction::NewInstance { dst, type_idx } => {
                         let cls = dex
                             .types
                             .get(type_idx as usize)
                             .cloned()
                             .unwrap_or_else(|| "Ljava/lang/Object;".into());
+                        self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
                         regs[dst as usize] = self.alloc_object(cls);
+                    }
+                    DalvikInstruction::NewArray {
+                        dst,
+                        len_reg,
+                        type_idx,
+                    } => {
+                        let cls = dex
+                            .types
+                            .get(type_idx as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "[Ljava/lang/Object;".into());
+                        let len = regs
+                            .get(len_reg as usize)
+                            .map(DalvikValue::as_int)
+                            .unwrap_or(0)
+                            .clamp(0, 4096) as usize;
+                        let arr_val = self.alloc_object(cls);
+                        if let DalvikValue::Object { id, .. } = &arr_val {
+                            self.arrays.insert(*id, vec![DalvikValue::Int(0); len]);
+                        }
+                        regs[dst as usize] = arr_val;
                     }
                     DalvikInstruction::Cmp { kind, dst, lhs, rhs } => {
                         let v = match kind {
                             CmpKind::Long => {
-                                let a = regs[lhs as usize].as_int() as i64;
-                                let b = regs[rhs as usize].as_int() as i64;
+                                let a = regs[lhs as usize].as_long();
+                                let b = regs[rhs as usize].as_long();
                                 a.cmp(&b) as i32
                             }
                             CmpKind::FloatLt | CmpKind::DoubleLt | CmpKind::FloatGt | CmpKind::DoubleGt => {
@@ -229,22 +285,39 @@ impl DalvikVm {
                             display: exc.as_display(),
                         });
                     }
-                    DalvikInstruction::Aget { dst, .. } => {
-                        regs[dst as usize] = DalvikValue::Null;
+                    DalvikInstruction::Aget { dst, arr, idx } => {
+                        let i = regs[idx as usize].as_int().max(0) as usize;
+                        let val = match &regs[arr as usize] {
+                            DalvikValue::Object { id, .. } => self
+                                .arrays
+                                .get(id)
+                                .and_then(|v| v.get(i))
+                                .cloned()
+                                .unwrap_or(DalvikValue::Int(0)),
+                            _ => DalvikValue::Int(0),
+                        };
+                        regs[dst as usize] = val;
                     }
-                    DalvikInstruction::Aput { .. } => {}
+                    DalvikInstruction::Aput { src, arr, idx } => {
+                        let i = regs[idx as usize].as_int().max(0) as usize;
+                        if let DalvikValue::Object { id, .. } = &regs[arr as usize] {
+                            if let Some(vec) = self.arrays.get_mut(id) {
+                                if i < vec.len() {
+                                    vec[i] = regs[src as usize].clone();
+                                }
+                            }
+                        }
+                    }
                     DalvikInstruction::Goto { offset } => {
                         next_pc = apply_branch(pc, offset)?;
                     }
                     DalvikInstruction::IfTest { cond, a, b, offset } => {
-                        let va = regs[a as usize].as_int();
-                        let vb = regs[b as usize].as_int();
-                        if eval_cond(cond, va, vb) {
+                        if eval_pair_cond(cond, &regs[a as usize], &regs[b as usize]) {
                             next_pc = apply_branch(pc, offset)?;
                         }
                     }
                     DalvikInstruction::IfTestZero { cond, reg, offset } => {
-                        let v = regs[reg as usize].as_int();
+                        let v = as_branch_i32(&regs[reg as usize]);
                         if eval_cond(cond, v, 0) {
                             next_pc = apply_branch(pc, offset)?;
                         }
@@ -268,6 +341,10 @@ impl DalvikVm {
                         }
                     }
                     DalvikInstruction::Sget { dst, field_idx } => {
+                        if let Some(f) = dex.fields.get(field_idx as usize) {
+                            let cls = f.class_type.clone();
+                            self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
+                        }
                         let key = field_key(dex, field_idx);
                         let val = self
                             .static_fields
@@ -277,6 +354,10 @@ impl DalvikVm {
                         regs[dst as usize] = val;
                     }
                     DalvikInstruction::Sput { src, field_idx } => {
+                        if let Some(f) = dex.fields.get(field_idx as usize) {
+                            let cls = f.class_type.clone();
+                            self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
+                        }
                         let key = field_key(dex, field_idx);
                         self.static_fields.insert(key, regs[src as usize].clone());
                     }
@@ -345,6 +426,28 @@ impl DalvikVm {
         Ok(DalvikValue::Void)
     }
 
+    fn ensure_clinit(
+        &mut self,
+        dex: &DexFile,
+        class_desc: &str,
+        bridge: &mut dyn DalvikHostBridge,
+        trace: &mut VmExecutionTrace,
+        depth: usize,
+    ) -> Result<(), DexError> {
+        if !self.initialized_classes.insert(class_desc.to_string()) {
+            return Ok(());
+        }
+        if depth >= 24 {
+            return Ok(());
+        }
+        if let Ok((_, clinit)) = dex.find_method_in_class(class_desc, "<clinit>") {
+            if clinit.code.is_some() {
+                let _ = self.execute_method_depth(dex, &clinit, &[], bridge, trace, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_invoke(
         &mut self,
@@ -359,10 +462,50 @@ impl DalvikVm {
         let Some(method_meta) = dex.methods.get(method_idx as usize).cloned() else {
             return Ok(DalvikValue::Void);
         };
+        let mut sig = dex.method_display(method_idx as u32);
+        if method_meta.name == "<init>" || method_meta.name == "getProperty" {
+            if let Some(a1) = call_args.get(1).or_else(|| call_args.first()) {
+                sig.push_str(&format!(" [arg={}]", a1.as_display()));
+            }
+        }
+        if trace.recent_calls.len() >= 20 {
+            trace.recent_calls.remove(0);
+        }
+        trace.recent_calls.push(sig);
+        if kind == InvokeKind::Static {
+            self.ensure_clinit(dex, &method_meta.class_type, bridge, trace, depth)?;
+        }
 
-        // 1. Tenta resolver método implementado dentro do próprio DEX (incluindo InvokeKind::Super
-        // quando a superclasse está definida no mesmo DEX, como AppCompatActivity ofuscada).
-        if let Ok((_, target)) = dex.find_method_in_class(&method_meta.class_type, &method_meta.name) {
+        // 1. Tenta resolver método implementado dentro do próprio DEX:
+        //    - Para Virtual/Interface, prioriza a classe concreta do receptor (dispatch polimórfico real).
+        //    - Para Direct/Static/Super (e fallback), usa a classe declarada no method_idx.
+        if matches!(kind, InvokeKind::Virtual | InvokeKind::Interface) {
+            if let Some(DalvikValue::Object { class_name, .. }) = call_args.first() {
+                if class_name != &method_meta.class_type {
+                    if let Ok((_, target)) = dex.find_method_in_class_with_proto(
+                        class_name,
+                        &method_meta.name,
+                        Some(method_meta.proto_idx),
+                    ) {
+                        if target.code.is_some() {
+                            return self.execute_method_depth(
+                                dex,
+                                &target,
+                                call_args,
+                                bridge,
+                                trace,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok((_, target)) = dex.find_method_in_class_with_proto(
+            &method_meta.class_type,
+            &method_meta.name,
+            Some(method_meta.proto_idx),
+        ) {
             if target.code.is_some() {
                 return self.execute_method_depth(
                     dex,
@@ -375,8 +518,14 @@ impl DalvikVm {
             }
         }
 
-        // 2. Delega para os stubs do Android Framework / JDK.
-        match bridge.on_invoke(kind, &method_meta.class_type, &method_meta.name, call_args) {
+        // 2. Delega para os stubs do Android Framework / JDK (com acesso a arrays Dalvik).
+        match bridge.on_invoke_with_arrays(
+            kind,
+            &method_meta.class_type,
+            &method_meta.name,
+            call_args,
+            &mut self.arrays,
+        ) {
             HostCallOutcome::Handled(val) => Ok(val),
             HostCallOutcome::Unhandled => {
                 let sig = dex.method_display(method_idx as u32);
@@ -443,6 +592,54 @@ fn eval_cond(cond: BranchCond, a: i32, b: i32) -> bool {
         BranchCond::Gt => a > b,
         BranchCond::Le => a <= b,
     }
+}
+
+fn as_branch_i32(v: &DalvikValue) -> i32 {
+    match v {
+        DalvikValue::Void | DalvikValue::Null => 0,
+        DalvikValue::Int(n) => *n,
+        DalvikValue::Long(n) => {
+            if *n == 0 {
+                0
+            } else {
+                1
+            }
+        }
+        DalvikValue::Float(f) => {
+            if *f == 0.0 {
+                0
+            } else {
+                1
+            }
+        }
+        DalvikValue::String(_) => 1,
+        DalvikValue::Object { id, .. } => (*id).max(1) as i32,
+    }
+}
+
+fn eval_pair_cond(cond: BranchCond, a: &DalvikValue, b: &DalvikValue) -> bool {
+    if matches!(cond, BranchCond::Eq | BranchCond::Ne)
+        && (matches!(
+            a,
+            DalvikValue::Object { .. } | DalvikValue::String(_) | DalvikValue::Null
+        ) || matches!(
+            b,
+            DalvikValue::Object { .. } | DalvikValue::String(_) | DalvikValue::Null
+        ))
+    {
+        let eq = match (a, b) {
+            (DalvikValue::Null, DalvikValue::Null)
+            | (DalvikValue::Null, DalvikValue::Int(0))
+            | (DalvikValue::Int(0), DalvikValue::Null) => true,
+            (DalvikValue::Object { id: id1, .. }, DalvikValue::Object { id: id2, .. }) => {
+                id1 == id2
+            }
+            (DalvikValue::String(s1), DalvikValue::String(s2)) => s1 == s2,
+            _ => false,
+        };
+        return if cond == BranchCond::Eq { eq } else { !eq };
+    }
+    eval_cond(cond, a.as_int(), b.as_int())
 }
 
 fn eval_unary(op: UnaryOp, v: DalvikValue) -> DalvikValue {

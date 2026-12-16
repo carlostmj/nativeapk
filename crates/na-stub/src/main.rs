@@ -3,62 +3,85 @@
 mod mode;
 mod platform;
 
+use std::collections::BTreeMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::process;
 
-use na_apk::{inspect_apk_file, read_apk_dex_blobs, read_apk_dex_blobs_from_bytes};
+use na_apk::{
+    inspect_apk_file, read_apk_assets_from_bytes, read_apk_dex_blobs_from_bytes,
+    read_apk_native_libs_from_bytes, AndroidAbi,
+};
 use na_dex::DexFile;
 use na_packager::{read_embedded_payload, StubManifest};
-use na_runtime::{run_activity_on_create, ActivityLaunchReport, RenderedUiElement};
+use na_runtime::{
+    clear_native_assets, native_asset_count, register_native_asset,
+    run_activity_on_create_with_context, ActivityLaunchReport, AppContextMeta, RenderedUiElement,
+};
 
-use mode::{StubAction, StubLaunchPlan, StubSource};
+use mode::{StubAction, StubLaunchPlan, StubRenderMode, StubSource};
 
 pub struct StubPresentation {
     pub manifest: StubManifest,
     pub vm_summary: String,
+    pub gl_surface_requested: bool,
 }
 
 fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, String> {
-    let (manifest, dex_blobs) = match source {
+    let (manifest, apk_bytes) = match source {
         StubSource::DirectApk(path) => {
             let meta = inspect_apk_file(path).map_err(|e| e.to_string())?;
-            let blobs = read_apk_dex_blobs(path).unwrap_or_default();
-            (StubManifest::from_apk(&meta), blobs)
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            (StubManifest::from_apk(&meta), bytes)
         }
         StubSource::EmbeddedTrailer => {
             let exe = env::current_exe().map_err(|e| e.to_string())?;
             let Some(payload) = read_embedded_payload(&exe).map_err(|e| e.to_string())? else {
                 return Ok(None);
             };
-            let blobs = read_embedded_dex_blobs(&exe, payload.apk_offset, payload.apk_len)
-                .unwrap_or_default();
-            (payload.manifest, blobs)
+            let bytes = read_embedded_bytes(&exe, payload.apk_offset, payload.apk_len)?;
+            (payload.manifest, bytes)
         }
     };
 
-    let vm_summary = execute_vm_stage2(&manifest, dex_blobs);
+    let (vm_summary, gl_surface_requested) = execute_vm_pipeline(&manifest, &apk_bytes);
     Ok(Some(StubPresentation {
         manifest,
         vm_summary,
+        gl_surface_requested,
     }))
 }
 
-fn read_embedded_dex_blobs(
+fn read_embedded_bytes(
     exe_path: &std::path::Path,
     apk_offset: u64,
     apk_len: u64,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<Vec<u8>, String> {
     let mut file = File::open(exe_path).map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(apk_offset))
         .map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; apk_len as usize];
     file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    read_apk_dex_blobs_from_bytes(&buf).map_err(|e| e.to_string())
+    Ok(buf)
 }
 
-fn execute_vm_stage2(manifest: &StubManifest, blobs: Vec<(String, Vec<u8>)>) -> String {
+fn execute_vm_pipeline(manifest: &StubManifest, apk_bytes: &[u8]) -> (String, bool) {
+    clear_native_assets();
+    if let Ok(assets) = read_apk_assets_from_bytes(apk_bytes) {
+        for (rel, data) in assets {
+            register_native_asset(&rel, &data);
+        }
+    }
+
+    let native_libs: BTreeMap<String, Vec<u8>> =
+        read_apk_native_libs_from_bytes(apk_bytes, Some(&AndroidAbi::X86_64))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, name, bytes)| (name, bytes))
+            .collect();
+
+    let blobs = read_apk_dex_blobs_from_bytes(apk_bytes).unwrap_or_default();
     let mut dexes = Vec::new();
     for (_name, bytes) in blobs {
         if let Ok(dex) = DexFile::parse(bytes) {
@@ -66,18 +89,38 @@ fn execute_vm_stage2(manifest: &StubManifest, blobs: Vec<(String, Vec<u8>)>) -> 
         }
     }
     if dexes.is_empty() || manifest.main_activity.starts_with('<') {
-        return "Dalvik VM (Etapa 2): nenhum bytecode DEX executável encontrado.".into();
+        return (
+            "Dalvik VM (Etapa 2): nenhum bytecode DEX executável encontrado.".into(),
+            false,
+        );
     }
-    let report = run_activity_on_create(&dexes, &manifest.main_activity);
-    format_vm_report(&report)
+
+    let meta = AppContextMeta {
+        package_name: manifest.package_name.clone(),
+        version_name: manifest.version_name.clone(),
+        version_code: 1,
+    };
+    let report =
+        run_activity_on_create_with_context(&dexes, &manifest.main_activity, native_libs, meta);
+    let gl_req = report.gl_surface_requested;
+    (format_vm_report(&report), gl_req)
 }
 
 fn format_vm_report(report: &ActivityLaunchReport) -> String {
     let mut lines = vec![format!(
-        "Dalvik VM (Etapa 2): onCreate={} | {} instruções",
+        "Dalvik VM (Etapa 2): onCreate={} | {} instruções | Assets={} | GLSurfaceView={}",
         if report.executed { "ok" } else { "não iniciado" },
-        report.instructions_executed
+        report.instructions_executed,
+        native_asset_count(),
+        report.gl_surface_requested,
     )];
+    if !report.loaded_elf_modules.is_empty() {
+        lines.push(format!(
+            "ELF64 carregados: {:?} | JNI nativas executadas: {}",
+            report.loaded_elf_modules,
+            report.resolved_jni_exports.len()
+        ));
+    }
     for elem in report.ui_elements.iter().take(2) {
         match elem {
             RenderedUiElement::TextLabel(t) => lines.push(format!("UI TextView: \"{t}\"")),
@@ -86,6 +129,9 @@ fn format_vm_report(report: &ActivityLaunchReport) -> String {
     }
     for log in report.logs.iter().take(2) {
         lines.push(format!("Log/{} [{}]: {}", log.level, log.tag, log.message));
+    }
+    if let Some(err) = &report.error {
+        lines.push(format!("Nota VM: {err}"));
     }
     if !report.unhandled_calls.is_empty() {
         lines.push(format!(
@@ -126,6 +172,12 @@ fn main() {
         }
     };
 
+    let effective_render = if pres.gl_surface_requested {
+        StubRenderMode::OpenGlSurface
+    } else {
+        plan.render_mode
+    };
+
     match plan.action {
         StubAction::CheckOnly => {
             println!(
@@ -137,9 +189,10 @@ fn main() {
             );
         }
         StubAction::ShowWindow => {
-            if let Err(err) = platform::present_app(&pres.manifest, &pres.vm_summary, plan.render_mode) {
+            if let Err(err) = platform::present_app(&pres.manifest, &pres.vm_summary, effective_render)
+            {
                 platform::attach_parent_console();
-                eprintln!("na-stub erro ao abrir janela: {err}");
+                eprintln!("na-stub erro gráfico: {err}");
                 process::exit(1);
             }
         }

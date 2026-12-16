@@ -18,6 +18,11 @@ pub enum JdkClass {
     Class,
     Throwable,
     Pattern,
+    Enum,
+    Random,
+    Math,
+    BoxedNumber,
+    Arrays,
     Unknown,
 }
 
@@ -43,6 +48,13 @@ impl JdkClass {
             | "Ljava/lang/IllegalStateException;"
             | "Ljava/lang/IllegalArgumentException;" => Self::Throwable,
             "Ljava/util/regex/Pattern;" => Self::Pattern,
+            "Ljava/lang/Enum;" => Self::Enum,
+            "Ljava/util/Random;" => Self::Random,
+            "Ljava/lang/Math;" => Self::Math,
+            "Ljava/lang/Long;" | "Ljava/lang/Integer;" | "Ljava/lang/Boolean;" | "Ljava/lang/Float;" => {
+                Self::BoxedNumber
+            }
+            "Ljava/util/Arrays;" => Self::Arrays,
             _ => Self::Unknown,
         }
     }
@@ -77,6 +89,11 @@ impl JdkStore {
             JdkClass::Class => handle_class(method_name, args),
             JdkClass::Throwable => handle_throwable(method_name, args),
             JdkClass::Pattern => handle_pattern(method_name),
+            JdkClass::Enum => handle_enum(method_name, args),
+            JdkClass::Random => handle_random(method_name),
+            JdkClass::Math => handle_math(method_name, args),
+            JdkClass::BoxedNumber => handle_boxed_number(method_name, args),
+            JdkClass::Arrays => handle_arrays(method_name, args),
             JdkClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
@@ -358,6 +375,111 @@ fn handle_pattern(method_name: &str) -> HostCallOutcome {
             class_name: "Ljava/util/regex/Matcher;".into(),
         }),
         _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
+    }
+}
+
+fn handle_enum(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    match method_name {
+        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+        "ordinal" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+        "name" | "toString" => {
+            let name = args.first().map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::String(name))
+        }
+        _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
+    }
+}
+
+fn handle_random(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+        "nextFloat" => HostCallOutcome::Handled(DalvikValue::Float(0.5)),
+        "nextLong" => HostCallOutcome::Handled(DalvikValue::Long(1)),
+        _ => HostCallOutcome::Handled(DalvikValue::Int(1)),
+    }
+}
+
+fn as_f32(val: Option<&DalvikValue>) -> f32 {
+    match val {
+        Some(DalvikValue::Float(f)) => *f,
+        Some(other) => other.as_int() as f32,
+        None => 0.0,
+    }
+}
+
+fn handle_math(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    let a = args.first().map(DalvikValue::as_int).unwrap_or(0);
+    let b = args.get(1).map(DalvikValue::as_int).unwrap_or(0);
+    match method_name {
+        "max" => match args.first() {
+            Some(DalvikValue::Float(fa)) => HostCallOutcome::Handled(DalvikValue::Float(fa.max(as_f32(args.get(1))))),
+            Some(DalvikValue::Long(la)) => HostCallOutcome::Handled(DalvikValue::Long((*la).max(b as i64))),
+            _ => HostCallOutcome::Handled(DalvikValue::Int(a.max(b))),
+        },
+        "min" => match args.first() {
+            Some(DalvikValue::Float(fa)) => HostCallOutcome::Handled(DalvikValue::Float(fa.min(as_f32(args.get(1))))),
+            _ => HostCallOutcome::Handled(DalvikValue::Int(a.min(b))),
+        },
+        "abs" => match args.first() {
+            Some(DalvikValue::Float(fa)) => HostCallOutcome::Handled(DalvikValue::Float(fa.abs())),
+            _ => HostCallOutcome::Handled(DalvikValue::Int(a.saturating_abs())),
+        },
+        "ceil" => HostCallOutcome::Handled(DalvikValue::Float(as_f32(args.first()).ceil())),
+        "floor" => HostCallOutcome::Handled(DalvikValue::Float(as_f32(args.first()).floor())),
+        "round" => HostCallOutcome::Handled(DalvikValue::Int(as_f32(args.first()).round() as i32)),
+        "sqrt" => HostCallOutcome::Handled(DalvikValue::Float(as_f32(args.first()).sqrt())),
+        "pow" => HostCallOutcome::Handled(DalvikValue::Float(as_f32(args.first()).powf(as_f32(args.get(1))))),
+        _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn handle_boxed_number(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    match method_name {
+        "numberOfLeadingZeros" => {
+            let v = match args.first() {
+                Some(DalvikValue::Long(n)) => (*n as u64).leading_zeros() as i32,
+                Some(other) => (other.as_int() as u32).leading_zeros() as i32,
+                None => 32,
+            };
+            HostCallOutcome::Handled(DalvikValue::Int(v))
+        }
+        "bitCount" => {
+            let v = match args.first() {
+                Some(DalvikValue::Long(n)) => (*n as u64).count_ones() as i32,
+                Some(other) => (other.as_int() as u32).count_ones() as i32,
+                None => 0,
+            };
+            HostCallOutcome::Handled(DalvikValue::Int(v))
+        }
+        "valueOf" => {
+            let v = args.first().cloned().unwrap_or(DalvikValue::Int(0));
+            HostCallOutcome::Handled(v)
+        }
+        "intValue" | "booleanValue" => {
+            HostCallOutcome::Handled(DalvikValue::Int(args.first().map(DalvikValue::as_int).unwrap_or(0)))
+        }
+        "longValue" => {
+            let v = match args.first() {
+                Some(DalvikValue::Long(n)) => *n,
+                Some(other) => other.as_int() as i64,
+                None => 0,
+            };
+            HostCallOutcome::Handled(DalvikValue::Long(v))
+        }
+        "toString" => {
+            HostCallOutcome::Handled(DalvikValue::String(args.first().map(DalvikValue::as_display).unwrap_or_default()))
+        }
+        _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn handle_arrays(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    match method_name {
+        "copyOf" | "copyOfRange" => {
+            HostCallOutcome::Handled(args.first().cloned().unwrap_or(DalvikValue::Null))
+        }
+        "equals" => HostCallOutcome::Handled(DalvikValue::Int(i32::from(args.first() == args.get(1)))),
+        _ => HostCallOutcome::Handled(DalvikValue::Void),
     }
 }
 

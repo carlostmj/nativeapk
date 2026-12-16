@@ -23,6 +23,9 @@ pub enum ContextClass {
     SharedPreferencesEditor,
     Handler,
     Looper,
+    InstallSourceInfo,
+    EglContext,
+    Egl10,
     Unknown,
 }
 
@@ -50,6 +53,9 @@ impl ContextClass {
             "Landroid/content/SharedPreferences$Editor;" => Self::SharedPreferencesEditor,
             "Landroid/os/Handler;" => Self::Handler,
             "Landroid/os/Looper;" => Self::Looper,
+            "Landroid/content/pm/InstallSourceInfo;" => Self::InstallSourceInfo,
+            "Ljavax/microedition/khronos/egl/EGLContext;" => Self::EglContext,
+            "Ljavax/microedition/khronos/egl/EGL10;" => Self::Egl10,
             _ => Self::Unknown,
         }
     }
@@ -133,6 +139,14 @@ impl ContextState {
                 "getMainLooper" | "myLooper" => obj("Landroid/os/Looper;", 2008),
                 _ => HostCallOutcome::Handled(DalvikValue::Void),
             },
+            ContextClass::InstallSourceInfo => HostCallOutcome::Handled(DalvikValue::String(
+                self.meta.package_name.clone(),
+            )),
+            ContextClass::EglContext => match method_name {
+                "getEGL" => obj("Ljavax/microedition/khronos/egl/EGL10;", 2040),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
+            ContextClass::Egl10 => self.handle_egl10(method_name),
             ContextClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
@@ -161,6 +175,7 @@ impl ContextState {
     fn handle_package_manager(&self, method_name: &str) -> HostCallOutcome {
         match method_name {
             "getPackageInfo" => obj("Landroid/content/pm/PackageInfo;", 2013),
+            "getInstallSourceInfo" => obj("Landroid/content/pm/InstallSourceInfo;", 2014),
             "getInstallerPackageName" => HostCallOutcome::Handled(DalvikValue::Null),
             "hasSystemFeature" => HostCallOutcome::Handled(DalvikValue::Int(1)),
             _ => HostCallOutcome::Handled(DalvikValue::Null),
@@ -193,6 +208,21 @@ impl ContextState {
             "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
             "containsKey" | "getBoolean" | "getInt" => HostCallOutcome::Handled(DalvikValue::Int(0)),
             _ => HostCallOutcome::Handled(DalvikValue::Null),
+        }
+    }
+
+    fn handle_egl10(&mut self, method_name: &str) -> HostCallOutcome {
+        match method_name {
+            "eglGetDisplay" => obj("Ljavax/microedition/khronos/egl/EGLDisplay;", 2041),
+            "eglInitialize" => {
+                let ok = crate::ffi::probe_gpu_opengl().context_created;
+                self.gl_surface_requested = true;
+                HostCallOutcome::Handled(DalvikValue::Int(i32::from(ok)))
+            }
+            "eglChooseConfig" | "eglTerminate" | "eglMakeCurrent" | "eglSwapBuffers" => {
+                HostCallOutcome::Handled(DalvikValue::Int(1))
+            }
+            _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
         }
     }
 }

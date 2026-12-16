@@ -49,15 +49,40 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         if let HostCallOutcome::Handled(v) = self.jdk.handle_invoke(class_desc, method_name, args) {
             return HostCallOutcome::Handled(v);
         }
-        if let Some((mod_id, addr, sym)) =
-            self.framework.try_resolve_native_jni(class_desc, method_name)
+        if let Some((mod_id, addr, sym, ret)) =
+            self.framework.try_resolve_native_jni(class_desc, method_name, args)
         {
             self.framework
                 .resolved_jni_exports
-                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x})"));
-            return HostCallOutcome::Handled(DalvikValue::Void);
+                .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x}) -> 0x{ret:x}"));
+            return HostCallOutcome::Handled(DalvikValue::Long(ret));
         }
         HostCallOutcome::Unhandled
+    }
+
+    fn on_invoke_with_arrays(
+        &mut self,
+        kind: InvokeKind,
+        class_desc: &str,
+        method_name: &str,
+        args: &[DalvikValue],
+        arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
+    ) -> HostCallOutcome {
+        if class_desc == "Ljavax/microedition/khronos/egl/EGL10;"
+            && method_name == "eglChooseConfig"
+        {
+            // eglChooseConfig(display, attrib_list, configs, config_size, num_config)
+            if let Some(DalvikValue::Object { id, .. }) = args.last() {
+                if let Some(vec) = arrays.get_mut(id) {
+                    if let Some(slot) = vec.first_mut() {
+                        *slot = DalvikValue::Int(1);
+                    }
+                }
+            }
+            self.context.gl_surface_requested = true;
+            return HostCallOutcome::Handled(DalvikValue::Int(1));
+        }
+        self.on_invoke(kind, class_desc, method_name, args)
     }
 }
 
@@ -73,6 +98,7 @@ pub struct ActivityLaunchReport {
     pub resolved_jni_exports: Vec<String>,
     pub gl_surface_requested: bool,
     pub unhandled_calls: Vec<String>,
+    pub recent_calls: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -117,6 +143,12 @@ pub fn run_activity_on_create_with_context(
             continue;
         }
         let mut vm = DalvikVm::default();
+        vm.set_static_field("Landroid/os/Build$VERSION;", "SDK_INT", DalvikValue::Int(34));
+        vm.set_static_field("Landroid/os/Build$VERSION;", "RELEASE", DalvikValue::String("14".into()));
+        vm.set_static_field("Landroid/os/Build;", "MODEL", DalvikValue::String("NativeAPK-PC".into()));
+        vm.set_static_field("Landroid/os/Build;", "MANUFACTURER", DalvikValue::String("NativeAPK".into()));
+        vm.set_static_field("Landroid/os/Build;", "BRAND", DalvikValue::String("NativeAPK".into()));
+        vm.set_static_field("Landroid/os/Build;", "DEVICE", DalvikValue::String("generic_x86_64".into()));
         let mut bridge = AndroidFrameworkBridge::default();
         bridge.framework.set_available_native_libs(native_libs);
         bridge.context.meta = app_meta;
@@ -161,6 +193,7 @@ pub fn run_activity_on_create_with_context(
         report.resolved_jni_exports = bridge.framework.resolved_jni_exports;
         report.gl_surface_requested = bridge.context.gl_surface_requested;
         report.unhandled_calls = trace.unhandled_calls;
+        report.recent_calls = trace.recent_calls;
         return report;
     }
 

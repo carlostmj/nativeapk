@@ -98,8 +98,18 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                     report.loaded_libraries, report.loaded_elf_modules
                 );
             }
+            if !report.resolved_jni_exports.is_empty() {
+                println!(
+                    "Chamadas JNI nativas executadas ({}): {}",
+                    report.resolved_jni_exports.len(),
+                    report.resolved_jni_exports.join(", ")
+                );
+            }
             if let Some(err) = report.error {
                 println!("Nota/Erro VM: {err}");
+                if !report.recent_calls.is_empty() {
+                    println!("  Últimas chamadas: {}", report.recent_calls.join(" -> "));
+                }
             }
             for log in &report.logs {
                 println!("  [Log/{}] {}: {}", log.level, log.tag, log.message);

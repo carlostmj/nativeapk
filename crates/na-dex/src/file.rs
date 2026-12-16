@@ -165,6 +165,15 @@ impl DexFile {
         class_name: &str,
         method_name: &str,
     ) -> Result<(DexClassDef, DexEncodedMethod), DexError> {
+        self.find_method_in_class_with_proto(class_name, method_name, None)
+    }
+
+    pub fn find_method_in_class_with_proto(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        proto_idx: Option<u16>,
+    ) -> Result<(DexClassDef, DexEncodedMethod), DexError> {
         let cls = self
             .find_class(class_name)
             .ok_or_else(|| DexError::ClassNotFound(class_name.to_string()))?
@@ -172,7 +181,9 @@ impl DexFile {
         let data = self.parse_class_data(&cls)?;
         for m in data.direct_methods.into_iter().chain(data.virtual_methods) {
             if let Some(meta) = self.methods.get(m.method_idx as usize) {
-                if meta.name == method_name {
+                if meta.name == method_name
+                    && proto_idx.map_or(true, |p| meta.proto_idx == p)
+                {
                     return Ok((cls, m));
                 }
             }
