@@ -32,6 +32,10 @@ impl AndroidFrameworkBridge {
 }
 
 impl DalvikHostBridge for AndroidFrameworkBridge {
+    fn on_method_entered(&mut self, class_desc: &str) {
+        self.jdk.set_current_method_class(class_desc);
+    }
+
     fn on_invoke(
         &mut self,
         kind: InvokeKind,

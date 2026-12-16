@@ -298,6 +298,8 @@ pub enum DalvikInstruction {
     Cmp { kind: CmpKind, dst: u16, lhs: u16, rhs: u16 },
     Throw { reg: u16 },
     Goto { offset: i32 },
+    PackedSwitch { reg: u16, payload_offset: i32 },
+    SparseSwitch { reg: u16, payload_offset: i32 },
     IfTest { cond: BranchCond, a: u16, b: u16, offset: i32 },
     IfTestZero { cond: BranchCond, reg: u16, offset: i32 },
     Aget { dst: u16, arr: u16, idx: u16 },
@@ -514,9 +516,20 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
             let elements = (0..hi_byte).map(|off| start + off).collect();
             Ok((DalvikInstruction::FilledNewArray { type_idx, elements }, 3))
         }
-        DalvikOpcode::FillArrayData | DalvikOpcode::PackedSwitch | DalvikOpcode::SparseSwitch => {
-            // 31t: 3 units (ignora tabela em execução simplificada)
+        DalvikOpcode::FillArrayData => {
+            // 31t: payload de fill-array-data ignorado na execução simplificada.
             Ok((DalvikInstruction::Nop, 3))
+        }
+        DalvikOpcode::PackedSwitch | DalvikOpcode::SparseSwitch => {
+            let offset_low = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("switch payload offset"))? as u32;
+            let offset_high = *insns.get(pc + 2).ok_or(DexError::OutOfBounds("switch payload offset"))? as u32;
+            let payload_offset = (offset_low | (offset_high << 16)) as i32;
+            let instruction = if op_byte == 0x2b {
+                DalvikInstruction::PackedSwitch { reg: hi_byte, payload_offset }
+            } else {
+                DalvikInstruction::SparseSwitch { reg: hi_byte, payload_offset }
+            };
+            Ok((instruction, 3))
         }
         DalvikOpcode::Cmp(kind) => {
             let u1 = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("cmp 23x"))?;

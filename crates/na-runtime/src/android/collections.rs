@@ -133,6 +133,9 @@ pub struct JdkStore {
     byte_outputs: BTreeMap<u32, Vec<u8>>,
     file_paths: BTreeMap<u32, String>,
     asset_descriptors: BTreeMap<u32, String>,
+    current_method_class: String,
+    stack_trace_classes: BTreeMap<u32, String>,
+    enum_values: BTreeMap<u32, (String, i32)>,
     next_alloc_id: u32,
 }
 
@@ -174,6 +177,19 @@ impl JdkStore {
             eprintln!("[na-io] call {class_desc}->{method_name} args={args:?}");
         }
         match JdkClass::from_descriptor(class_desc) {
+            JdkClass::Thread if method_name == "getStackTrace" => {
+                let array_id = self.alloc_id();
+                let frame_id = self.alloc_id();
+                self.stack_trace_classes.insert(frame_id, self.current_method_class.clone());
+                arrays.insert(array_id, vec![DalvikValue::Object {
+                    id: frame_id,
+                    class_name: "Ljava/lang/StackTraceElement;".into(),
+                }]);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: array_id,
+                    class_name: "[Ljava/lang/StackTraceElement;".into(),
+                })
+            }
             JdkClass::File => self.handle_file_with_arrays(method_name, args, arrays),
             JdkClass::AssetManager => self.handle_asset_manager_with_arrays(method_name, args, arrays),
             JdkClass::AssetFileDescriptor => self.handle_asset_file_descriptor(method_name, args),
@@ -750,12 +766,12 @@ impl JdkStore {
             JdkClass::Executor => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Thread => handle_thread(method_name),
             JdkClass::File => self.handle_file(method_name, args),
-            JdkClass::StackTraceElement => handle_stack_trace_element(method_name),
+            JdkClass::StackTraceElement => self.handle_stack_trace_element(method_name, args),
             JdkClass::Objects => handle_objects(method_name, args),
             JdkClass::Class => handle_class(method_name, args),
             JdkClass::Throwable => handle_throwable(method_name, args),
             JdkClass::Pattern => handle_pattern(method_name),
-            JdkClass::Enum => handle_enum(method_name, args),
+            JdkClass::Enum => self.handle_enum(method_name, args),
             JdkClass::Random => handle_random(method_name),
             JdkClass::Math => handle_math(method_name, args),
             JdkClass::BoxedNumber => handle_boxed_number(method_name, args),
@@ -773,6 +789,59 @@ impl JdkStore {
             | JdkClass::ByteArrayOutputStream => HostCallOutcome::Unhandled,
             JdkClass::Runnable => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Unknown => HostCallOutcome::Unhandled,
+        }
+    }
+
+    pub fn set_current_method_class(&mut self, class_desc: &str) {
+        self.current_method_class = class_desc.to_string();
+    }
+
+    fn handle_stack_trace_element(&self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        let class_name = args
+            .first()
+            .and_then(|value| obj_id(Some(value)))
+            .and_then(|id| self.stack_trace_classes.get(&id))
+            .map(|name| descriptor_to_binary_name(name))
+            .unwrap_or_else(|| "java.lang.Thread".into());
+        match method_name {
+            "getClassName" => HostCallOutcome::Handled(DalvikValue::String(class_name)),
+            "getMethodName" => HostCallOutcome::Handled(DalvikValue::String("getStackTrace".into())),
+            "getLineNumber" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+            _ => HostCallOutcome::Handled(DalvikValue::String(String::new())),
+        }
+    }
+
+    fn handle_enum(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        let receiver_id = obj_id(args.first());
+        match method_name {
+            "<init>" => {
+                if let Some(id) = receiver_id {
+                    let name = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+                    let ordinal = args.get(2).map(DalvikValue::as_int).unwrap_or(0);
+                    self.enum_values.insert(id, (name, ordinal));
+                }
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "ordinal" => HostCallOutcome::Handled(DalvikValue::Int(
+                receiver_id.and_then(|id| self.enum_values.get(&id).map(|(_, n)| *n)).unwrap_or(0),
+            )),
+            "name" | "toString" => HostCallOutcome::Handled(DalvikValue::String(
+                receiver_id
+                    .and_then(|id| self.enum_values.get(&id).map(|(name, _)| name.clone()))
+                    .unwrap_or_default(),
+            )),
+            "compareTo" => {
+                let lhs = receiver_id
+                    .and_then(|id| self.enum_values.get(&id).map(|(_, ordinal)| *ordinal))
+                    .unwrap_or(0);
+                let rhs = args
+                    .get(1)
+                    .and_then(|value| obj_id(Some(value)))
+                    .and_then(|id| self.enum_values.get(&id).map(|(_, ordinal)| *ordinal))
+                    .unwrap_or(0);
+                HostCallOutcome::Handled(DalvikValue::Int(lhs - rhs))
+            }
+            _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
         }
     }
 
@@ -1465,17 +1534,6 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
     }
 }
 
-fn handle_stack_trace_element(method_name: &str) -> HostCallOutcome {
-    match method_name {
-        "getClassName" => {
-            HostCallOutcome::Handled(DalvikValue::String("com.nativeapk.MainActivity".into()))
-        }
-        "getMethodName" => HostCallOutcome::Handled(DalvikValue::String("onCreate".into())),
-        "getLineNumber" => HostCallOutcome::Handled(DalvikValue::Int(1)),
-        _ => HostCallOutcome::Handled(DalvikValue::String(String::new())),
-    }
-}
-
 fn handle_objects(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
     match method_name {
         "requireNonNull" => {
@@ -1494,10 +1552,31 @@ fn handle_class(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
     match method_name {
         "getSimpleName" | "getName" => {
             let s = args.first().map(DalvikValue::as_display).unwrap_or_default();
-            HostCallOutcome::Handled(DalvikValue::String(s))
+            HostCallOutcome::Handled(DalvikValue::String(descriptor_to_binary_name(&s)))
         }
         "getResource" | "getResourceAsStream" => HostCallOutcome::Handled(DalvikValue::Null),
         _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn descriptor_to_binary_name(descriptor: &str) -> String {
+    if descriptor.starts_with('L') && descriptor.ends_with(';') {
+        descriptor[1..descriptor.len() - 1].replace('/', ".")
+    } else if descriptor.starts_with('[') {
+        descriptor.replace('/', ".")
+    } else {
+        match descriptor {
+            "Z" => "boolean".into(),
+            "B" => "byte".into(),
+            "C" => "char".into(),
+            "S" => "short".into(),
+            "I" => "int".into(),
+            "J" => "long".into(),
+            "F" => "float".into(),
+            "D" => "double".into(),
+            "V" => "void".into(),
+            _ => descriptor.to_string(),
+        }
     }
 }
 
@@ -1524,18 +1603,6 @@ fn handle_pattern(method_name: &str) -> HostCallOutcome {
         }),
         "find" | "matches" => HostCallOutcome::Handled(DalvikValue::Int(0)),
         "group" => HostCallOutcome::Handled(DalvikValue::String(String::new())),
-        _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
-    }
-}
-
-fn handle_enum(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
-    match method_name {
-        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
-        "ordinal" => HostCallOutcome::Handled(DalvikValue::Int(0)),
-        "name" | "toString" => {
-            let name = args.first().map(DalvikValue::as_display).unwrap_or_default();
-            HostCallOutcome::Handled(DalvikValue::String(name))
-        }
         _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
     }
 }

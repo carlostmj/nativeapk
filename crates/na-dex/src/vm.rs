@@ -58,6 +58,8 @@ pub enum HostCallOutcome {
 
 /// Ponte implementada por `na-runtime` para interceptar chamadas ao Android Framework / JDK.
 pub trait DalvikHostBridge {
+    fn on_method_entered(&mut self, _class_desc: &str) {}
+
     fn on_invoke(
         &mut self,
         kind: InvokeKind,
@@ -185,6 +187,9 @@ impl DalvikVm {
         let Some(ref code) = method.code else {
             return Ok(DalvikValue::Void);
         };
+        if let Some(method_meta) = dex.methods.get(method.method_idx as usize) {
+            bridge.on_method_entered(&method_meta.class_type);
+        }
 
         let reg_count = (code.registers_size as usize).max(args.len()).max(1);
         let mut regs = vec![DalvikValue::Null; reg_count];
@@ -379,6 +384,41 @@ impl DalvikVm {
                     }
                     DalvikInstruction::Goto { offset } => {
                         next_pc = apply_branch(pc, offset)?;
+                    }
+                    DalvikInstruction::PackedSwitch { reg, payload_offset } => {
+                        let payload = pc as i64 + payload_offset as i64;
+                        if let Ok(payload) = usize::try_from(payload) {
+                            if code.insns.get(payload) == Some(&0x0100) {
+                                let size = code.insns.get(payload + 1).copied().unwrap_or(0) as usize;
+                                let first_key = read_i32_units(&code.insns, payload + 2).unwrap_or(0);
+                                let key = regs.get(reg as usize).map(DalvikValue::as_int).unwrap_or(0);
+                                let index = key.wrapping_sub(first_key);
+                                if index >= 0 && (index as usize) < size {
+                                    if let Some(offset) = read_i32_units(&code.insns, payload + 4 + index as usize * 2) {
+                                        next_pc = apply_branch(pc, offset)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DalvikInstruction::SparseSwitch { reg, payload_offset } => {
+                        let payload = pc as i64 + payload_offset as i64;
+                        if let Ok(payload) = usize::try_from(payload) {
+                            if code.insns.get(payload) == Some(&0x0200) {
+                                let size = code.insns.get(payload + 1).copied().unwrap_or(0) as usize;
+                                let key = regs.get(reg as usize).map(DalvikValue::as_int).unwrap_or(0);
+                                let keys_start = payload + 2;
+                                let targets_start = keys_start + size * 2;
+                                for index in 0..size {
+                                    if read_i32_units(&code.insns, keys_start + index * 2) == Some(key) {
+                                        if let Some(offset) = read_i32_units(&code.insns, targets_start + index * 2) {
+                                            next_pc = apply_branch(pc, offset)?;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     DalvikInstruction::IfTest { cond, a, b, offset } => {
                         if eval_pair_cond(cond, &regs[a as usize], &regs[b as usize]) {
@@ -581,6 +621,11 @@ impl DalvikVm {
             return Ok(DalvikValue::Void);
         };
         let mut sig = dex.method_display(method_idx as u32);
+        if std::env::var_os("NA_TRACE_THREADS").is_some()
+            && (method_meta.class_type == "Ljava/lang/Thread;" || method_meta.name == "start")
+        {
+            eprintln!("[na-thread] {kind:?} {} args={call_args:?}", dex.method_display(method_idx as u32));
+        }
         if std::env::var_os("NA_TRACE_MESSAGES").is_some()
             && (method_meta.class_type == "Landroid/os/Message;"
                 || method_meta.class_type == "Landroid/os/Handler;"
@@ -1042,6 +1087,12 @@ fn eval_unary(op: UnaryOp, v: DalvikValue) -> DalvikValue {
             other => DalvikValue::Int(other.as_int()),
         },
     }
+}
+
+fn read_i32_units(insns: &[u16], start: usize) -> Option<i32> {
+    let low = *insns.get(start)? as u32;
+    let high = *insns.get(start + 1)? as u32;
+    Some((low | (high << 16)) as i32)
 }
 
 fn as_float(v: &DalvikValue) -> f32 {
