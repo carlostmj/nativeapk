@@ -1,12 +1,15 @@
 #include "na_bionic.hpp"
 #include "na_elf_types.hpp"
+#include "na_jni.hpp"
 #include "na_native.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -239,6 +242,46 @@ void protect_segment(void* addr, size_t size, uint32_t p_flags) noexcept {
 #endif
 }
 
+struct LoadedModuleRecord {
+    uint64_t load_bias = 0;
+    const Elf64Sym* syms = nullptr;
+    const char* strs = nullptr;
+    uint32_t sym_count = 0;
+    uint64_t strsz = 0;
+    uint64_t jni_onload_addr = 0;
+};
+
+std::mutex g_modules_mu;
+uint32_t g_next_module_id = 1;
+std::unordered_map<uint32_t, LoadedModuleRecord> g_modules;
+
+// No Windows x86_64, `%fs` aponta para 0 (não mapeado), enquanto `%gs:0x1480` é o slot seguro
+// `TEB.TlsSlots[0]` por thread. Reescreve `mov/xor/cmp/sub %fs:0x28, %reg` (9 bytes) para `%gs:0x1480`.
+uint32_t patch_windows_fs_canary(uint8_t* code, size_t len) noexcept {
+#if !defined(_WIN32)
+    (void)code;
+    (void)len;
+    return 0;
+#else
+    uint32_t count = 0;
+    if (len < 9) return 0;
+    for (size_t i = 0; i + 9 <= len; ++i) {
+        if (code[i] == 0x64 && (code[i + 1] == 0x48 || code[i + 1] == 0x4C) &&
+            (code[i + 2] == 0x8B || code[i + 2] == 0x33 || code[i + 2] == 0x3B ||
+             code[i + 2] == 0x2B) &&
+            code[i + 4] == 0x25 && code[i + 5] == 0x28 && code[i + 6] == 0x00 &&
+            code[i + 7] == 0x00 && code[i + 8] == 0x00) {
+            code[i] = 0x65;     // %gs:
+            code[i + 5] = 0x80; // 0x1480 (TEB.TlsSlots[0])
+            code[i + 6] = 0x14;
+            ++count;
+            i += 8;
+        }
+    }
+    return count;
+#endif
+}
+
 } // namespace
 
 extern "C" NaElfInspectReport na_native_inspect_elf(const uint8_t* data, size_t len) {
@@ -406,14 +449,83 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
     for (const auto* ph : parsed.loads) {
         const uint64_t seg_start = align_down(ph->p_vaddr);
         const uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz);
+        if ((ph->p_flags & kPfX) != 0) {
+            rep.fs_canary_patches += patch_windows_fs_canary(
+                base_bytes + (ph->p_vaddr - parsed.min_vaddr),
+                static_cast<size_t>(ph->p_filesz));
+        }
         protect_segment(
             reinterpret_cast<void*>(load_bias + seg_start),
             static_cast<size_t>(seg_end - seg_start),
             ph->p_flags);
     }
 
+    {
+        std::lock_guard lock(g_modules_mu);
+        rep.module_id = g_next_module_id++;
+        g_modules[rep.module_id] = LoadedModuleRecord{
+            .load_bias = load_bias,
+            .syms = syms,
+            .strs = strs,
+            .sym_count = sym_count,
+            .strsz = dm.strsz,
+            .jni_onload_addr = rep.jni_onload_addr,
+        };
+    }
+
     rep.status = NA_ELF_OK;
     rep.mapped_base = base_addr;
     rep.mapped_size = span;
     return rep;
+}
+
+extern "C" uint64_t na_native_find_export(uint32_t module_id, const char* symbol_name) {
+    if (!symbol_name) return 0;
+    LoadedModuleRecord rec;
+    {
+        std::lock_guard lock(g_modules_mu);
+        auto it = g_modules.find(module_id);
+        if (it == g_modules.end()) return 0;
+        rec = it->second;
+    }
+    if (!rec.syms || !rec.strs) return 0;
+    const std::string_view target(symbol_name);
+    for (uint32_t i = 0; i < rec.sym_count; ++i) {
+        const auto& sym = rec.syms[i];
+        if (sym.st_shndx == 0 || (rec.strsz > 0 && sym.st_name >= rec.strsz)) {
+            continue;
+        }
+        if (std::string_view(rec.strs + sym.st_name) == target) {
+            return rec.load_bias + sym.st_value;
+        }
+    }
+    return 0;
+}
+
+extern "C" NaJniCallReport na_native_call_jni_onload(uint32_t module_id) {
+    NaJniCallReport out{};
+    const uint64_t fn = na_native_find_export(module_id, "JNI_OnLoad");
+    if (fn == 0) {
+        out.return_code = -1;
+        return out;
+    }
+    na::jni::reset_counters();
+    out.return_code = na::jni::invoke_jni_onload(fn);
+    const auto c = na::jni::get_counters();
+    out.classes_found = c.classes_found;
+    out.fields_resolved = c.fields_resolved;
+    out.methods_resolved = c.methods_resolved;
+    out.natives_registered = c.natives_registered;
+    out.direct_buffers_created = c.direct_buffers_created;
+    return out;
+}
+
+extern "C" uint64_t na_native_smoke_test_libgdx(uint32_t module_id, int32_t size_bytes) {
+    const uint64_t new_fn =
+        na_native_find_export(module_id, "Java_com_badlogic_gdx_utils_BufferUtils_newDisposableByteBuffer");
+    const uint64_t get_fn =
+        na_native_find_export(module_id, "Java_com_badlogic_gdx_utils_BufferUtils_getBufferAddress");
+    const uint64_t free_fn =
+        na_native_find_export(module_id, "Java_com_badlogic_gdx_utils_BufferUtils_freeMemory");
+    return na::jni::test_libgdx_direct_buffer(new_fn, get_fn, free_fn, size_bytes);
 }

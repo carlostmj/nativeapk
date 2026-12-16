@@ -66,14 +66,25 @@ typedef struct NaElfInspectReport {
 
 typedef struct NaElfLoadReport {
     NaElfStatus status;
+    uint32_t module_id;
     uint64_t mapped_base;
     uint64_t mapped_size;
     uint32_t relocations_applied;
     uint32_t bionic_symbols_resolved;
     uint32_t stubbed_symbols;
+    uint32_t fs_canary_patches;
     uint8_t has_jni_onload;
     uint64_t jni_onload_addr;
 } NaElfLoadReport;
+
+typedef struct NaJniCallReport {
+    int32_t return_code;
+    uint32_t classes_found;
+    uint32_t fields_resolved;
+    uint32_t methods_resolved;
+    uint32_t natives_registered;
+    uint32_t direct_buffers_created;
+} NaJniCallReport;
 
 /** Retorna metadados e estado dos subsistemas nativos C++20. */
 NaNativeInfo na_native_get_info(void);
@@ -83,6 +94,15 @@ NaElfInspectReport na_native_inspect_elf(const uint8_t* data, size_t len);
 
 /** Mapeia segmentos PT_LOAD de um ELF64 x86_64 em memória, aplica relocações e resolve Bionic. */
 NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len);
+
+/** Localiza um símbolo exportado pelo nome dentro de um módulo ELF carregado. */
+uint64_t na_native_find_export(uint32_t module_id, const char* symbol_name);
+
+/** Invoca `JNI_OnLoad(JavaVM*, nullptr)` de um módulo ELF carregado com ponte JNI. */
+NaJniCallReport na_native_call_jni_onload(uint32_t module_id);
+
+/** Exercita os exports `BufferUtils` de `libgdx.so` sobre a ponte `JNIEnv`. */
+uint64_t na_native_smoke_test_libgdx(uint32_t module_id, int32_t size_bytes);
 
 #ifdef __cplusplus
 }

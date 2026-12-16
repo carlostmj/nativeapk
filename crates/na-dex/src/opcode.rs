@@ -29,6 +29,15 @@ pub enum IntBinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     NegInt,
     NotInt,
@@ -94,6 +103,7 @@ pub enum DalvikOpcode {
     Unary(UnaryOp),
     IntBin(IntBinOp),
     IntBin2Addr(IntBinOp),
+    FloatBin2Addr(FloatBinOp),
     IntLit16(IntBinOp),
     IntLit8(IntBinOp),
     Unsupported(u8),
@@ -186,6 +196,12 @@ impl DalvikOpcode {
             0xb2 => Self::IntBin2Addr(IntBinOp::Mul),
             0xb3 => Self::IntBin2Addr(IntBinOp::Div),
             0xb4 => Self::IntBin2Addr(IntBinOp::Rem),
+            0xb5..=0xc5 => Self::IntBin2Addr(IntBinOp::Add), // long/logic/shift 2addr
+            0xc6 | 0xcb => Self::FloatBin2Addr(FloatBinOp::Add),
+            0xc7 | 0xcc => Self::FloatBin2Addr(FloatBinOp::Sub),
+            0xc8 | 0xcd => Self::FloatBin2Addr(FloatBinOp::Mul),
+            0xc9 | 0xce => Self::FloatBin2Addr(FloatBinOp::Div),
+            0xca | 0xcf => Self::FloatBin2Addr(FloatBinOp::Rem),
             0xd0 => Self::IntLit16(IntBinOp::Add),
             0xd1 => Self::IntLit16(IntBinOp::Sub),
             0xd2 => Self::IntLit16(IntBinOp::Mul),
@@ -228,6 +244,7 @@ pub enum DalvikInstruction {
     Invoke { kind: InvokeKind, method_idx: u16, args: Vec<u16> },
     Unary { op: UnaryOp, dst: u16, src: u16 },
     IntBin { op: IntBinOp, dst: u16, lhs: u16, rhs: u16 },
+    FloatBin { op: FloatBinOp, dst: u16, lhs: u16, rhs: u16 },
     IntBinLit { op: IntBinOp, dst: u16, lhs: u16, imm: i32 },
 }
 
@@ -578,6 +595,19 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
             let rhs = (hi_byte >> 4) & 0x0F;
             Ok((
                 DalvikInstruction::IntBin {
+                    op,
+                    dst,
+                    lhs: dst,
+                    rhs,
+                },
+                1,
+            ))
+        }
+        DalvikOpcode::FloatBin2Addr(op) => {
+            let dst = hi_byte & 0x0F;
+            let rhs = (hi_byte >> 4) & 0x0F;
+            Ok((
+                DalvikInstruction::FloatBin {
                     op,
                     dst,
                     lhs: dst,

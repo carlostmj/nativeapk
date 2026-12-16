@@ -9,8 +9,9 @@ pub use android::{
     AndroidLogLevel, FrameworkClass, JdkClass, RenderedUiElement,
 };
 pub use ffi::{
-    inspect_elf_bytes, load_elf_x86_64_bytes, query_native_core, ElfArch, ElfInspectReport,
-    ElfLoadReport, ElfStatus, HostArch, HostOs, NativeCoreInfo, SubsystemState,
+    call_jni_onload, inspect_elf_bytes, load_elf_x86_64_bytes, query_native_core,
+    smoke_test_libgdx_buffer, ElfArch, ElfInspectReport, ElfLoadReport, ElfStatus, HostArch,
+    HostOs, JniCallReport, NativeCoreInfo, SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

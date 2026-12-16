@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::error::DexError;
 use crate::file::{DexEncodedMethod, DexFile};
-use crate::opcode::{decode_instruction, BranchCond, DalvikInstruction, IntBinOp, InvokeKind, UnaryOp};
+use crate::opcode::{
+    decode_instruction, BranchCond, DalvikInstruction, FloatBinOp, IntBinOp, InvokeKind, UnaryOp,
+};
 
 /// Valor em tempo de execução dentro da mini VM Dalvik.
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +273,11 @@ impl DalvikVm {
                         let b = regs[rhs as usize].as_int();
                         regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, b)?);
                     }
+                    DalvikInstruction::FloatBin { op, dst, lhs, rhs } => {
+                        let a = as_float(&regs[lhs as usize]);
+                        let b = as_float(&regs[rhs as usize]);
+                        regs[dst as usize] = DalvikValue::Float(eval_float_bin(op, a, b));
+                    }
                     DalvikInstruction::IntBinLit { op, dst, lhs, imm } => {
                         let a = regs[lhs as usize].as_int();
                         regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, imm)?);
@@ -440,6 +447,23 @@ fn eval_unary(op: UnaryOp, v: DalvikValue) -> DalvikValue {
             DalvikValue::Float(f) => DalvikValue::Int(f as i32),
             other => DalvikValue::Int(other.as_int()),
         },
+    }
+}
+
+fn as_float(v: &DalvikValue) -> f32 {
+    match v {
+        DalvikValue::Float(f) => *f,
+        other => other.as_int() as f32,
+    }
+}
+
+fn eval_float_bin(op: FloatBinOp, a: f32, b: f32) -> f32 {
+    match op {
+        FloatBinOp::Add => a + b,
+        FloatBinOp::Sub => a - b,
+        FloatBinOp::Mul => a * b,
+        FloatBinOp::Div => a / b,
+        FloatBinOp::Rem => a % b,
     }
 }
 

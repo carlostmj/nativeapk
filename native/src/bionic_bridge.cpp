@@ -52,6 +52,15 @@ NA_SYSV_ABI const char* shim_strchr(const char* s, int c) { return std::strchr(s
 NA_SYSV_ABI const char* shim_strstr(const char* a, const char* b) { return std::strstr(a, b); }
 
 NA_SYSV_ABI int shim_puts(const char* s) { return std::puts(s ? s : ""); }
+NA_SYSV_ABI int shim_atoi(const char* s) { return s ? std::atoi(s) : 0; }
+NA_SYSV_ABI int shim_system_property_get(const char* name, char* value) {
+    if (name && std::strcmp(name, "ro.build.version.sdk") == 0 && value) {
+        std::strcpy(value, "34");
+        return 2;
+    }
+    if (value) value[0] = '\0';
+    return 0;
+}
 
 NA_SYSV_ABI int shim_android_log_write(int prio, const char* tag, const char* text) {
     std::fprintf(stderr, "[AndroidLog/%d][%s] %s\n", prio, tag ? tag : "?", text ? text : "");
@@ -141,6 +150,8 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("strstr", &shim_strstr, String),
 
     SYM_ENTRY("puts", &shim_puts, Io),
+    SYM_ENTRY("atoi", &shim_atoi, Io),
+    SYM_ENTRY("__system_property_get", &shim_system_property_get, AndroidLog),
     SYM_ENTRY("__android_log_write", &shim_android_log_write, AndroidLog),
     SYM_ENTRY("__android_log_print", &shim_android_log_print, AndroidLog),
 

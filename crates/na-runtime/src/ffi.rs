@@ -186,19 +186,33 @@ struct NaElfInspectReportRaw {
 #[repr(C)]
 struct NaElfLoadReportRaw {
     status: u32,
+    module_id: u32,
     mapped_base: u64,
     mapped_size: u64,
     relocations_applied: u32,
     bionic_symbols_resolved: u32,
     stubbed_symbols: u32,
+    fs_canary_patches: u32,
     has_jni_onload: u8,
     jni_onload_addr: u64,
+}
+
+#[repr(C)]
+struct NaJniCallReportRaw {
+    return_code: i32,
+    classes_found: u32,
+    fields_resolved: u32,
+    methods_resolved: u32,
+    natives_registered: u32,
+    direct_buffers_created: u32,
 }
 
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
     fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
+    fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
+    fn na_native_smoke_test_libgdx(module_id: u32, size_bytes: i32) -> u64;
 }
 
 /// Metadados estruturados retornados pelo núcleo C++20 via C ABI.
@@ -228,13 +242,25 @@ pub struct ElfInspectReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfLoadReport {
     pub status: ElfStatus,
+    pub module_id: u32,
     pub mapped_base: u64,
     pub mapped_size: u64,
     pub relocations_applied: u32,
     pub bionic_symbols_resolved: u32,
     pub stubbed_symbols: u32,
+    pub fs_canary_patches: u32,
     pub has_jni_onload: bool,
     pub jni_onload_addr: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JniCallReport {
+    pub return_code: i32,
+    pub classes_found: u32,
+    pub fields_resolved: u32,
+    pub methods_resolved: u32,
+    pub natives_registered: u32,
+    pub direct_buffers_created: u32,
 }
 
 /// Consulta o núcleo C++20 (`native/`) via FFI.
@@ -271,12 +297,30 @@ pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
     let raw = unsafe { na_native_load_elf(bytes.as_ptr(), bytes.len()) };
     ElfLoadReport {
         status: ElfStatus::from_raw(raw.status),
+        module_id: raw.module_id,
         mapped_base: raw.mapped_base,
         mapped_size: raw.mapped_size,
         relocations_applied: raw.relocations_applied,
         bionic_symbols_resolved: raw.bionic_symbols_resolved,
         stubbed_symbols: raw.stubbed_symbols,
+        fs_canary_patches: raw.fs_canary_patches,
         has_jni_onload: raw.has_jni_onload != 0,
         jni_onload_addr: raw.jni_onload_addr,
     }
+}
+
+pub fn call_jni_onload(module_id: u32) -> JniCallReport {
+    let raw = unsafe { na_native_call_jni_onload(module_id) };
+    JniCallReport {
+        return_code: raw.return_code,
+        classes_found: raw.classes_found,
+        fields_resolved: raw.fields_resolved,
+        methods_resolved: raw.methods_resolved,
+        natives_registered: raw.natives_registered,
+        direct_buffers_created: raw.direct_buffers_created,
+    }
+}
+
+pub fn smoke_test_libgdx_buffer(module_id: u32, size_bytes: i32) -> u64 {
+    unsafe { na_native_smoke_test_libgdx(module_id, size_bytes) }
 }

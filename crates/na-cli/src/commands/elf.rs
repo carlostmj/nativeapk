@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use na_apk::{read_apk_native_libs, AndroidAbi};
-use na_runtime::{inspect_elf_bytes, load_elf_x86_64_bytes, ElfStatus};
+use na_runtime::{
+    call_jni_onload, inspect_elf_bytes, load_elf_x86_64_bytes, smoke_test_libgdx_buffer, ElfStatus,
+};
 
 pub fn execute(apk_path: &Path, load_x64: bool) -> Result<(), String> {
     let filter = if load_x64 {
@@ -32,15 +34,36 @@ pub fn execute(apk_path: &Path, load_x64: bool) -> Result<(), String> {
         if load_x64 && abi == AndroidAbi::X86_64 && insp.status == ElfStatus::Ok {
             let loaded = load_elf_x86_64_bytes(&bytes);
             println!(
-                "      [LOAD x86_64] status={} | base=0x{:x} | size=0x{:x} | relocs={} | bionic={} | stubs={} | JNI_OnLoad=0x{:x}",
+                "      [LOAD x86_64] id={} | status={} | base=0x{:x} | size=0x{:x} | relocs={} | bionic={} | stubs={} | fs_patch={} | JNI_OnLoad=0x{:x}",
+                loaded.module_id,
                 loaded.status,
                 loaded.mapped_base,
                 loaded.mapped_size,
                 loaded.relocations_applied,
                 loaded.bionic_symbols_resolved,
                 loaded.stubbed_symbols,
+                loaded.fs_canary_patches,
                 loaded.jni_onload_addr
             );
+
+            if loaded.status == ElfStatus::Ok && loaded.has_jni_onload {
+                let jni = call_jni_onload(loaded.module_id);
+                println!(
+                    "      [JNI_OnLoad] ret=0x{:x} | classes={} | fields={} | methods={} | natives_registered={}",
+                    jni.return_code,
+                    jni.classes_found,
+                    jni.fields_resolved,
+                    jni.methods_resolved,
+                    jni.natives_registered
+                );
+            }
+
+            if loaded.status == ElfStatus::Ok && name == "libgdx.so" {
+                let buf_addr = smoke_test_libgdx_buffer(loaded.module_id, 256);
+                println!(
+                    "      [JNI libgdx BufferUtils(256B)] native_addr=0x{buf_addr:x}"
+                );
+            }
         }
     }
 
