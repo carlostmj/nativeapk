@@ -237,6 +237,10 @@ pub struct DalvikSession {
     vm: DalvikVm,
     bridge: AndroidFrameworkBridge,
     trace: VmExecutionTrace,
+    activity: DalvikValue,
+    main_activity: String,
+    started: bool,
+    resumed: bool,
 }
 
 fn find_method_across_dexes(
@@ -267,6 +271,92 @@ impl DalvikSession {
 
     pub fn gl_call_names(&self) -> &[String] {
         &self.bridge.context.gl_call_names
+    }
+
+    pub fn has_android_surface_callbacks(&self) -> bool {
+        !self.bridge.context.surface_callbacks.is_empty()
+    }
+
+    /// Deliver Activity lifecycle callbacks once the native host window exists.
+    pub fn step_activity_lifecycle(&mut self) -> Result<usize, String> {
+        let before = self.trace.instructions_executed;
+        for name in ["onStart", "onResume"] {
+            let already_delivered = if name == "onStart" { self.started } else { self.resumed };
+            if already_delivered {
+                continue;
+            }
+            if let Some((didx, method)) =
+                find_method_across_dexes(&self.dexes, &self.main_activity, name)
+            {
+                self.vm
+                    .execute_method_multi(
+                        &self.dexes,
+                        didx,
+                        &method,
+                        std::slice::from_ref(&self.activity),
+                        &mut self.bridge,
+                        &mut self.trace,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            if name == "onStart" {
+                self.started = true;
+            } else {
+                self.resumed = true;
+            }
+        }
+        Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    /// Deliver the Android `SurfaceHolder.Callback` events after the host window exists.
+    pub fn step_android_surface_created(&mut self, width: i32, height: i32) -> Result<usize, String> {
+        let callbacks = self.bridge.context.surface_callbacks.clone();
+        if callbacks.is_empty() {
+            return Ok(0);
+        }
+        let holder = DalvikValue::Object {
+            id: 2090,
+            class_name: "Landroid/view/SurfaceHolder;".into(),
+        };
+        let before = self.trace.instructions_executed;
+        for callback in callbacks {
+            let DalvikValue::Object { class_name, .. } = &callback else { continue };
+            if let Some((didx, method)) =
+                find_method_across_dexes(&self.dexes, class_name, "surfaceCreated")
+            {
+                self.vm
+                    .execute_method_multi(
+                        &self.dexes,
+                        didx,
+                        &method,
+                        &[callback.clone(), holder.clone()],
+                        &mut self.bridge,
+                        &mut self.trace,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some((didx, method)) =
+                find_method_across_dexes(&self.dexes, class_name, "surfaceChanged")
+            {
+                self.vm
+                    .execute_method_multi(
+                        &self.dexes,
+                        didx,
+                        &method,
+                        &[
+                            callback,
+                            holder.clone(),
+                            DalvikValue::Int(1),
+                            DalvikValue::Int(width),
+                            DalvikValue::Int(height),
+                        ],
+                        &mut self.bridge,
+                        &mut self.trace,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(self.trace.instructions_executed.saturating_sub(before))
     }
 
     pub fn unhandled_calls(&self) -> &[String] {
@@ -449,7 +539,7 @@ pub fn start_dalvik_session(
                     dex_files,
                     oc_dex,
                     &on_create,
-                    &[activity_obj, DalvikValue::Null],
+                    &[activity_obj.clone(), DalvikValue::Null],
                     &mut bridge,
                     &mut trace,
                 ) {
@@ -478,6 +568,10 @@ pub fn start_dalvik_session(
             vm,
             bridge,
             trace,
+            activity: activity_obj,
+            main_activity: main_activity.to_string(),
+            started: false,
+            resumed: false,
         };
         return (Some(session), report);
     }

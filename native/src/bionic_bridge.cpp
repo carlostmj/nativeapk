@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <string_view>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -26,11 +28,18 @@
 namespace {
 
 int g_dummy_errno = 0;
+uint32_t g_android_page_size = 4096;
+uintptr_t g_stack_chk_guard = static_cast<uintptr_t>(0x5a17c0deu);
+std::atomic<uint32_t> g_next_pthread_key{1};
+thread_local std::unordered_map<uint32_t, void*> g_pthread_values;
 
 NA_SYSV_ABI void* shim_malloc(size_t sz) { return std::malloc(sz); }
 NA_SYSV_ABI void* shim_calloc(size_t n, size_t sz) { return std::calloc(n, sz); }
 NA_SYSV_ABI void* shim_realloc(void* p, size_t sz) { return std::realloc(p, sz); }
 NA_SYSV_ABI void shim_free(void* p) { std::free(p); }
+NA_SYSV_ABI void* shim_operator_new(size_t size) { return std::malloc(size ? size : 1); }
+NA_SYSV_ABI void* shim_operator_new_array(size_t size) { return std::malloc(size ? size : 1); }
+NA_SYSV_ABI void shim_operator_delete(void* ptr) { std::free(ptr); }
 NA_SYSV_ABI void shim_abort() { std::abort(); }
 NA_SYSV_ABI int* shim_errno() { return &g_dummy_errno; }
 NA_SYSV_ABI void shim_stack_chk_fail() { std::abort(); }
@@ -54,6 +63,30 @@ NA_SYSV_ABI void* shim_memmove(void* dst, const void* src, size_t n) {
     return std::memmove(dst, src, n);
 }
 NA_SYSV_ABI void* shim_memset(void* dst, int ch, size_t n) {
+    if (std::getenv("NA_TRACE_NATIVE") && n > 1024 * 1024) {
+        const auto* ret = static_cast<const unsigned char*>(__builtin_return_address(0));
+        const auto* frame = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+        std::fprintf(stderr, "[na-native] large memset dst=%p byte=0x%x size=0x%zx caller=%p\n",
+                     dst, ch, n, __builtin_return_address(0));
+        std::fprintf(stderr, "[na-native] allocator page parameter candidate=0x%zx\n",
+                     static_cast<size_t>(frame[2 + 0xa8 / sizeof(uintptr_t)]));
+#if defined(_WIN32)
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (dst && ::VirtualQuery(dst, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+            std::fprintf(stderr, "[na-native] memset region base=%p allocation=%p size=0x%zx state=0x%lx protect=0x%lx\n",
+                         mbi.BaseAddress, mbi.AllocationBase, static_cast<size_t>(mbi.RegionSize),
+                         static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect));
+        }
+        void* frames[12]{};
+        const USHORT frame_count = ::CaptureStackBackTrace(0, 12, frames, nullptr);
+        std::fprintf(stderr, "[na-native] memset stack=");
+        for (USHORT i = 0; i < frame_count; ++i) std::fprintf(stderr, "%s%p", i ? "," : "", frames[i]);
+        std::fprintf(stderr, "\n");
+#endif
+        std::fprintf(stderr, "[na-native] caller bytes=");
+        for (int i = -8; i < 8; ++i) std::fprintf(stderr, "%02x", ret[i]);
+        std::fprintf(stderr, "\n");
+    }
     return std::memset(dst, ch, n);
 }
 NA_SYSV_ABI int shim_memcmp(const void* a, const void* b, size_t n) {
@@ -83,6 +116,50 @@ NA_SYSV_ABI long shim_strtol(const char* nptr, char** endptr, int base) {
 
 NA_SYSV_ABI int shim_puts(const char* s) { return std::puts(s ? s : ""); }
 NA_SYSV_ABI int shim_atoi(const char* s) { return s ? std::atoi(s) : 0; }
+NA_SYSV_ABI long shim_sysconf(int name) {
+    // Bionic's _SC_PAGESIZE is 40 (the value used by this APK's Unity
+    // allocator). Returning zero here corrupts its page-alignment arithmetic.
+    if (name == 40) {
+        if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] sysconf(_SC_PAGESIZE) -> 4096\n");
+        return 4096;
+    }
+    return -1;
+}
+#if defined(_WIN32)
+NA_SYSV_ABI void* shim_mmap(void* hint, size_t length, int prot, int flags, int fd, int32_t offset) {
+    (void)prot;
+    (void)offset;
+    constexpr int kMapAnonymous = 0x20;
+    if (length == 0 || (flags & kMapAnonymous) == 0 || fd != -1)
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    const size_t page = 4096;
+    if (length > SIZE_MAX - (page - 1)) return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    const size_t rounded = (length + page - 1) & ~(page - 1);
+    void* requested = (flags & 0x10) ? hint : nullptr; // MAP_FIXED
+    void* mapped = ::VirtualAlloc(requested, rounded, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mapped) return reinterpret_cast<void*>(static_cast<uintptr_t>(-1)); // MAP_FAILED
+    if (std::getenv("NA_TRACE_NATIVE") && length >= 64 * 1024 * 1024) {
+        std::fprintf(stderr, "[na-native] mmap length=0x%zx -> %p\n", length, mapped);
+    }
+    return mapped;
+}
+NA_SYSV_ABI void* shim_mmap64(void* hint, size_t length, int prot, int flags, int fd, int64_t offset) {
+    (void)offset;
+    return shim_mmap(hint, length, prot, flags, fd, 0);
+}
+NA_SYSV_ABI int shim_munmap(void* address, size_t) {
+    if (!address || address == reinterpret_cast<void*>(static_cast<uintptr_t>(-1))) return -1;
+    return ::VirtualFree(address, 0, MEM_RELEASE) ? 0 : -1;
+}
+NA_SYSV_ABI int shim_mprotect(void* address, size_t length, int prot) {
+    DWORD protection = PAGE_NOACCESS;
+    if (prot & 0x4) protection = (prot & 0x2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+    else if (prot & 0x2) protection = PAGE_READWRITE;
+    else if (prot & 0x1) protection = PAGE_READONLY;
+    DWORD old_protection = 0;
+    return ::VirtualProtect(address, length, protection, &old_protection) ? 0 : -1;
+}
+#endif
 NA_SYSV_ABI int shim_vsnprintf(char* buf, size_t sz, const char* fmt, va_list ap) {
     return std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
 }
@@ -136,6 +213,24 @@ NA_SYSV_ABI int shim_pthread_mutex_init(void*, const void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_mutex_lock(void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_mutex_unlock(void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_mutex_destroy(void*) { return 0; }
+NA_SYSV_ABI int shim_pthread_key_create(uint32_t* key, void (*)(void*)) {
+    if (!key) return 22;
+    *key = g_next_pthread_key.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+NA_SYSV_ABI int shim_pthread_key_delete(uint32_t) { return 0; }
+NA_SYSV_ABI void* shim_pthread_getspecific(uint32_t key) {
+    const auto it = g_pthread_values.find(key);
+    return it == g_pthread_values.end() ? nullptr : it->second;
+}
+NA_SYSV_ABI int shim_pthread_setspecific(uint32_t key, const void* value) {
+    try {
+        g_pthread_values[key] = const_cast<void*>(value);
+        return 0;
+    } catch (...) {
+        return 12;
+    }
+}
 NA_SYSV_ABI int shim_pthread_once(int* ctrl, void (*init_fn)()) {
     if (ctrl && *ctrl == 0) {
         *ctrl = 1;
@@ -196,8 +291,14 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("calloc", &shim_calloc, Memory),
     SYM_ENTRY("realloc", &shim_realloc, Memory),
     SYM_ENTRY("free", &shim_free, Memory),
+    SYM_ENTRY("_Znwj", &shim_operator_new, CxxAbi),
+    SYM_ENTRY("_Znaj", &shim_operator_new_array, CxxAbi),
+    SYM_ENTRY("_ZdlPv", &shim_operator_delete, CxxAbi),
+    SYM_ENTRY("_ZdaPv", &shim_operator_delete, CxxAbi),
     SYM_ENTRY("abort", &shim_abort, Memory),
     SYM_ENTRY("__errno", &shim_errno, Memory),
+    SYM_ENTRY("__page_size", &g_android_page_size, Memory),
+    SYM_ENTRY("__stack_chk_guard", &g_stack_chk_guard, Memory),
     SYM_ENTRY("__stack_chk_fail", &shim_stack_chk_fail, Memory),
     SYM_ENTRY("getenv", &shim_getenv, Memory),
     SYM_ENTRY("qsort", &shim_qsort, Memory),
@@ -221,6 +322,13 @@ const SymbolEntry kBuiltinSymbols[] = {
 
     SYM_ENTRY("puts", &shim_puts, Io),
     SYM_ENTRY("atoi", &shim_atoi, Io),
+    SYM_ENTRY("sysconf", &shim_sysconf, Io),
+#if defined(_WIN32)
+    SYM_ENTRY("mmap", &shim_mmap, Memory),
+    SYM_ENTRY("mmap64", &shim_mmap64, Memory),
+    SYM_ENTRY("munmap", &shim_munmap, Memory),
+    SYM_ENTRY("mprotect", &shim_mprotect, Memory),
+#endif
     SYM_ENTRY("vsnprintf", &shim_vsnprintf, Io),
     SYM_ENTRY("fopen", &shim_fopen, Io),
     SYM_ENTRY("fread", &shim_fread, Io),
@@ -240,6 +348,10 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("pthread_mutex_lock", &shim_pthread_mutex_lock, Threading),
     SYM_ENTRY("pthread_mutex_unlock", &shim_pthread_mutex_unlock, Threading),
     SYM_ENTRY("pthread_mutex_destroy", &shim_pthread_mutex_destroy, Threading),
+    SYM_ENTRY("pthread_key_create", &shim_pthread_key_create, Threading),
+    SYM_ENTRY("pthread_key_delete", &shim_pthread_key_delete, Threading),
+    SYM_ENTRY("pthread_getspecific", &shim_pthread_getspecific, Threading),
+    SYM_ENTRY("pthread_setspecific", &shim_pthread_setspecific, Threading),
     SYM_ENTRY("pthread_once", &shim_pthread_once, Threading),
 
     SYM_ENTRY("sin", &shim_sin, Math),

@@ -444,12 +444,31 @@ pub fn show_app_window(
             false
         };
 
+        if let Some(ref mut sess) = session {
+            if let Err(error) = sess.step_activity_lifecycle() {
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-lifecycle] Activity onStart/onResume: {error}");
+                }
+            }
+        }
+
         let mut msg: MSG = zeroed();
         if gl_attached {
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
             let mut app_drives_gl = false;
             if let Some(ref mut sess) = session {
+                if sess.has_android_surface_callbacks() {
+                    let surface_result = sess.step_android_surface_created(
+                        client.right - client.left,
+                        client.bottom - client.top,
+                    );
+                    if let Err(error) = surface_result {
+                        if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                            eprintln!("[na-lifecycle] SurfaceHolder callbacks: {error}");
+                        }
+                    }
+                }
                 if sess.has_gl_renderer() {
                     gl_begin_frame(client.right - client.left, client.bottom - client.top);
                     let _ = sess.step_gl_surface_created(

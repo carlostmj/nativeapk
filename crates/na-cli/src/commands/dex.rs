@@ -144,6 +144,24 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                 );
             }
             if let Some(ref mut session) = session_opt {
+                let activity_lifecycle = session.step_activity_lifecycle();
+                println!("Activity onStart/onResume: {activity_lifecycle:?}");
+                println!("Últimas chamadas Activity: {}", session.recent_calls().iter().rev().take(20).cloned().collect::<Vec<_>>().join(" -> "));
+                if session.has_android_surface_callbacks() {
+                    let surface_res = session.step_android_surface_created(820, 540);
+                    println!("Android SurfaceHolder Lifecycle: {surface_res:?}");
+                    println!("Últimas chamadas Surface: {}", session.recent_calls().iter().rev().take(30).cloned().collect::<Vec<_>>().join(" -> "));
+                }
+                if !session.resolved_jni_exports().is_empty() {
+                    println!("JNI nativas após lifecycle/surface: {}", session.resolved_jni_exports().join(", "));
+                }
+                if !session.unhandled_calls().is_empty() {
+                    println!(
+                        "Chamadas sem suporte após lifecycle/surface ({}): {}",
+                        session.unhandled_calls().len(),
+                        session.unhandled_calls().iter().rev().take(8).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
                 if session.has_gl_renderer() {
                     let surf_res = session.step_gl_surface_created(820, 540);
                     let frame_res = session.step_gl_draw_frame();

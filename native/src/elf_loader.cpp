@@ -13,6 +13,21 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define NA_SYSV_ABI __attribute__((sysv_abi))
+#if defined(__i386__)
+#define NA_FORCE_ALIGN __attribute__((force_align_arg_pointer))
+#define NA_NOINLINE __attribute__((noinline))
+#else
+#define NA_FORCE_ALIGN
+#define NA_NOINLINE
+#endif
+#else
+#define NA_SYSV_ABI
+#define NA_FORCE_ALIGN
+#define NA_NOINLINE
+#endif
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -26,6 +41,22 @@ namespace {
 using namespace na::elf;
 
 constexpr uint64_t kPageSize = 4096;
+
+NA_NOINLINE void call_elf_initializer(uint64_t address) {
+#if defined(_WIN32) && defined(__i386__)
+    uintptr_t saved_sp = 0;
+    const uintptr_t target = static_cast<uintptr_t>(address);
+    asm volatile("movl %%esp, %0" : "=m"(saved_sp));
+    asm volatile("andl $-16, %%esp\n\tcall *%0"
+                 :
+                 : "r"(target)
+                 : "eax", "ecx", "edx", "memory", "cc");
+    asm volatile("movl %0, %%esp" : : "m"(saved_sp) : "memory");
+#else
+    using InitFn = void(NA_SYSV_ABI*)();
+    reinterpret_cast<InitFn>(address)();
+#endif
+}
 
 uint64_t align_down(uint64_t v) noexcept { return v & ~(kPageSize - 1); }
 uint64_t align_up(uint64_t v) noexcept { return (v + kPageSize - 1) & ~(kPageSize - 1); }
@@ -133,6 +164,9 @@ struct DynamicMeta {
     uint64_t pltrelsz = 0;
     uint64_t hash_vaddr = 0;
     uint64_t gnu_hash_vaddr = 0;
+    uint64_t init_vaddr = 0;
+    uint64_t init_array_vaddr = 0;
+    uint64_t init_array_sz = 0;
     uint32_t needed_count = 0;
 };
 
@@ -166,6 +200,15 @@ DynamicMeta parse_dynamic_raw(
             if (entries[i].d_val >= sizeof(Elf64Sym)) {
                 dm.syment = entries[i].d_val;
             }
+            break;
+        case DynTag::Init:
+            dm.init_vaddr = entries[i].d_val;
+            break;
+        case DynTag::InitArray:
+            dm.init_array_vaddr = entries[i].d_val;
+            break;
+        case DynTag::InitArraySz:
+            dm.init_array_sz = entries[i].d_val;
             break;
         case DynTag::Rela:
             dm.rela_vaddr = entries[i].d_val;
@@ -276,6 +319,9 @@ struct DynamicMeta32 {
     uint32_t jmprel_vaddr = 0;
     uint32_t pltrelsz = 0;
     uint32_t hash_vaddr = 0;
+    uint32_t init_vaddr = 0;
+    uint32_t init_array_vaddr = 0;
+    uint32_t init_array_sz = 0;
 };
 
 NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
@@ -355,6 +401,9 @@ NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
             case DynTag::JmpRel: dm.jmprel_vaddr = entries[i].d_val; break;
             case DynTag::PltRelSz: dm.pltrelsz = entries[i].d_val; break;
             case DynTag::Hash: dm.hash_vaddr = entries[i].d_val; break;
+            case DynTag::Init: dm.init_vaddr = entries[i].d_val; break;
+            case DynTag::InitArray: dm.init_array_vaddr = entries[i].d_val; break;
+            case DynTag::InitArraySz: dm.init_array_sz = entries[i].d_val; break;
             default: break;
             }
         }
@@ -452,6 +501,34 @@ NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
             .strsz = dm.strsz,
             .jni_onload_addr = onload,
         };
+    }
+    const auto run_x86_initializer = [&](uint32_t address, const char* source) {
+        if (address == 0 || address == UINT32_MAX) return;
+        const uint64_t runtime_address = address < load_bias ? load_bias + address : address;
+        const uint64_t virtual_address = runtime_address - load_bias;
+        bool executable = false;
+        for (const auto* ph : loads) {
+            if ((ph->p_flags & kPfX) != 0 && virtual_address >= ph->p_vaddr &&
+                virtual_address < static_cast<uint64_t>(ph->p_vaddr) + ph->p_memsz) {
+                executable = true;
+                break;
+            }
+        }
+        if (!executable) return;
+        if (std::getenv("NA_TRACE_NATIVE")) {
+            std::fprintf(stderr, "[na-native] ELF constructor %s at 0x%08x\n", source,
+                         static_cast<uint32_t>(runtime_address));
+        }
+        call_elf_initializer(runtime_address);
+    };
+    run_x86_initializer(dm.init_vaddr, "DT_INIT");
+    if (dm.init_array_sz != 0 && dm.init_array_sz % sizeof(uint32_t) == 0 &&
+        dm.init_array_sz <= 1024 * 1024 && dm.init_array_vaddr >= min_va &&
+        static_cast<uint64_t>(dm.init_array_vaddr) + dm.init_array_sz <= max_va) {
+        const auto* initializers = reinterpret_cast<const uint32_t*>(loaded_ptr(dm.init_array_vaddr));
+        for (uint32_t i = 0; i < dm.init_array_sz / sizeof(uint32_t); ++i) {
+            run_x86_initializer(initializers[i], "DT_INIT_ARRAY");
+        }
     }
     rep.status = NA_ELF_OK;
     rep.mapped_base = base_addr;
@@ -792,6 +869,35 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
             .strsz = dm.strsz,
             .jni_onload_addr = rep.jni_onload_addr,
         };
+    }
+
+    const auto run_x64_initializer = [&](uint64_t address, const char* source) {
+        if (address == 0 || address == UINT64_MAX) return;
+        const uint64_t runtime_address = address < load_bias ? load_bias + address : address;
+        const uint64_t virtual_address = runtime_address - load_bias;
+        bool executable = false;
+        for (const auto* ph : parsed.loads) {
+            if ((ph->p_flags & kPfX) != 0 && virtual_address >= ph->p_vaddr &&
+                virtual_address < ph->p_vaddr + ph->p_memsz) {
+                executable = true;
+                break;
+            }
+        }
+        if (!executable) return;
+        if (std::getenv("NA_TRACE_NATIVE")) {
+            std::fprintf(stderr, "[na-native] ELF constructor %s at 0x%llx\n", source,
+                         static_cast<unsigned long long>(runtime_address));
+        }
+        call_elf_initializer(runtime_address);
+    };
+    run_x64_initializer(dm.init_vaddr, "DT_INIT");
+    if (dm.init_array_sz != 0 && dm.init_array_sz % sizeof(uint64_t) == 0 &&
+        dm.init_array_sz <= 1024 * 1024 && dm.init_array_vaddr >= parsed.min_vaddr &&
+        dm.init_array_vaddr + dm.init_array_sz <= parsed.max_vaddr) {
+        const auto* initializers = reinterpret_cast<const uint64_t*>(load_bias + dm.init_array_vaddr);
+        for (uint64_t i = 0; i < dm.init_array_sz / sizeof(uint64_t); ++i) {
+            run_x64_initializer(initializers[i], "DT_INIT_ARRAY");
+        }
     }
 
     rep.status = NA_ELF_OK;

@@ -14,8 +14,14 @@
 
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define NA_SYSV_ABI __attribute__((sysv_abi))
+#if defined(__i386__)
+#define NA_FORCE_ALIGN __attribute__((force_align_arg_pointer))
+#else
+#define NA_FORCE_ALIGN
+#endif
 #else
 #define NA_SYSV_ABI
+#define NA_FORCE_ALIGN
 #endif
 
 namespace {
@@ -81,7 +87,7 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
                          static_cast<unsigned long>(info->ContextRecord->Edx),
                          static_cast<unsigned long>(info->ContextRecord->Ebp),
                          static_cast<unsigned long>(info->ContextRecord->Esp));
-            for (int i = 0; i < 8; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
+            for (int i = 0; i < 32; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
             std::fprintf(stderr, "\n");
         }
     }
@@ -489,7 +495,7 @@ void reset_counters() noexcept {
     st.counters = JniCounters{};
 }
 
-int32_t invoke_jni_onload(uint64_t fn_addr) noexcept {
+NA_FORCE_ALIGN int32_t invoke_jni_onload(uint64_t fn_addr) noexcept {
     if (fn_addr == 0) return -1;
     install_native_exception_trace();
     using JniOnLoadFn = int32_t(NA_SYSV_ABI*)(void* vm, void* reserved);
@@ -497,15 +503,15 @@ int32_t invoke_jni_onload(uint64_t fn_addr) noexcept {
     return fn(get_java_vm(), nullptr);
 }
 
-int64_t invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) noexcept {
+NA_FORCE_ALIGN int64_t invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1) noexcept {
     if (fn_addr == 0) return 0;
     using JavaI64Fn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, int64_t a0, int64_t a1);
     void* dummy_cls = reinterpret_cast<void*>(0x1234);
     return reinterpret_cast<JavaI64Fn>(fn_addr)(get_jni_env(), dummy_cls, arg0, arg1);
 }
 
-int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver, const uint64_t* args,
-                             size_t count) noexcept {
+NA_FORCE_ALIGN int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver, const uint64_t* args,
+                                             size_t count) noexcept {
     if (fn_addr == 0 || (count != 0 && !args) || count > 8) return 0;
     install_native_exception_trace();
     using JniVariadicFn = int64_t(NA_SYSV_ABI*)(void* env, void* cls, ...);

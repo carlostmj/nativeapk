@@ -17,6 +17,9 @@ pub enum ContextClass {
     Resources,
     Configuration,
     AssetManager,
+    SurfaceView,
+    SurfaceHolder,
+    Surface,
     GLSurfaceView,
     AudioManager,
     MediaBuilder,
@@ -54,6 +57,9 @@ impl ContextClass {
             "Landroid/content/res/Resources;" => Self::Resources,
             "Landroid/content/res/Configuration;" => Self::Configuration,
             "Landroid/content/res/AssetManager;" => Self::AssetManager,
+            "Landroid/view/SurfaceView;" => Self::SurfaceView,
+            "Landroid/view/SurfaceHolder;" => Self::SurfaceHolder,
+            "Landroid/view/Surface;" => Self::Surface,
             "Landroid/opengl/GLSurfaceView;" => Self::GLSurfaceView,
             "Landroid/media/AudioManager;" => Self::AudioManager,
             "Landroid/media/AudioAttributes$Builder;"
@@ -103,6 +109,7 @@ pub struct ContextState {
     pub meta: AppContextMeta,
     pub gl_surface_requested: bool,
     pub gl_renderer: Option<DalvikValue>,
+    pub surface_callbacks: Vec<DalvikValue>,
     pub gl_draw_calls: u32,
     pub gl_call_names: Vec<String>,
     pub started_intents: Vec<String>,
@@ -144,6 +151,38 @@ impl ContextState {
             },
             ContextClass::Configuration => HostCallOutcome::Handled(DalvikValue::Void),
             ContextClass::AssetManager => HostCallOutcome::Unhandled,
+            ContextClass::SurfaceView => match method_name {
+                "getHolder" => obj("Landroid/view/SurfaceHolder;", 2090),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
+            ContextClass::SurfaceHolder => match method_name {
+                "setFormat" | "setType" | "setFixedSize" | "setSizeFromLayout"
+                | "setKeepScreenOn" => HostCallOutcome::Handled(DalvikValue::Void),
+                "getSurface" => obj("Landroid/view/Surface;", 2091),
+                "addCallback" => {
+                    self.gl_surface_requested = true;
+                    if let Some(callback) = args.get(1) {
+                        if !self.surface_callbacks.contains(callback) {
+                            self.surface_callbacks.push(callback.clone());
+                        }
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Void)
+                }
+                "removeCallback" => {
+                    if let Some(callback) = args.get(1) {
+                        self.surface_callbacks.retain(|known| known != callback);
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Void)
+                }
+                "isCreating" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                _ => HostCallOutcome::Unhandled,
+            },
+            ContextClass::Surface => match method_name {
+                "isValid" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+                "getGenerationId" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+                "release" | "unlockCanvasAndPost" => HostCallOutcome::Handled(DalvikValue::Void),
+                _ => HostCallOutcome::Unhandled,
+            },
             ContextClass::GLSurfaceView => {
                 self.gl_surface_requested = true;
                 if method_name == "setRenderer" {
