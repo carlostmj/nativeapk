@@ -132,12 +132,26 @@ impl DalvikVm {
         bridge: &mut dyn DalvikHostBridge,
         trace: &mut VmExecutionTrace,
     ) -> Result<DalvikValue, DexError> {
-        self.execute_method_depth(dex, method, args, bridge, trace, 0)
+        self.execute_method_multi(std::slice::from_ref(dex), 0, method, args, bridge, trace)
     }
 
+    pub fn execute_method_multi(
+        &mut self,
+        dex_pool: &[DexFile],
+        start_dex: usize,
+        method: &DexEncodedMethod,
+        args: &[DalvikValue],
+        bridge: &mut dyn DalvikHostBridge,
+        trace: &mut VmExecutionTrace,
+    ) -> Result<DalvikValue, DexError> {
+        self.execute_method_depth(dex_pool, start_dex, method, args, bridge, trace, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_method_depth(
         &mut self,
-        dex: &DexFile,
+        dex_pool: &[DexFile],
+        cur_dex: usize,
         method: &DexEncodedMethod,
         args: &[DalvikValue],
         bridge: &mut dyn DalvikHostBridge,
@@ -147,6 +161,9 @@ impl DalvikVm {
         if depth > 24 {
             return Err(DexError::ExecutionError("profundidade de chamada excedida".into()));
         }
+        let Some(dex) = dex_pool.get(cur_dex) else {
+            return Ok(DalvikValue::Void);
+        };
         let Some(ref code) = method.code else {
             return Ok(DalvikValue::Void);
         };
@@ -237,7 +254,7 @@ impl DalvikVm {
                             .get(type_idx as usize)
                             .cloned()
                             .unwrap_or_else(|| "Ljava/lang/Object;".into());
-                        self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
+                        self.ensure_clinit(dex_pool, cur_dex, &cls, bridge, trace, depth)?;
                         regs[dst as usize] = self.alloc_object(cls);
                     }
                     DalvikInstruction::NewArray {
@@ -361,7 +378,7 @@ impl DalvikVm {
                     DalvikInstruction::Sget { dst, field_idx } => {
                         if let Some(f) = dex.fields.get(field_idx as usize) {
                             let cls = f.class_type.clone();
-                            self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
+                            self.ensure_clinit(dex_pool, cur_dex, &cls, bridge, trace, depth)?;
                         }
                         let key = field_key(dex, field_idx);
                         let val = self
@@ -374,7 +391,7 @@ impl DalvikVm {
                     DalvikInstruction::Sput { src, field_idx } => {
                         if let Some(f) = dex.fields.get(field_idx as usize) {
                             let cls = f.class_type.clone();
-                            self.ensure_clinit(dex, &cls, bridge, trace, depth)?;
+                            self.ensure_clinit(dex_pool, cur_dex, &cls, bridge, trace, depth)?;
                         }
                         let key = field_key(dex, field_idx);
                         self.static_fields.insert(key, regs[src as usize].clone());
@@ -407,7 +424,8 @@ impl DalvikVm {
                             .map(|&r| regs.get(r as usize).cloned().unwrap_or(DalvikValue::Null))
                             .collect();
                         last_result = self.dispatch_invoke(
-                            dex,
+                            dex_pool,
+                            cur_dex,
                             kind,
                             method_idx,
                             &call_args,
@@ -447,36 +465,33 @@ impl DalvikVm {
     #[allow(clippy::too_many_arguments)]
     fn instantiate_class_zero_arg(
         &mut self,
-        dex: &DexFile,
+        dex_pool: &[DexFile],
+        cur_dex: usize,
         cls_desc: &str,
         bridge: &mut dyn DalvikHostBridge,
         trace: &mut VmExecutionTrace,
         depth: usize,
     ) -> Result<DalvikValue, DexError> {
-        self.ensure_clinit(dex, cls_desc, bridge, trace, depth)?;
+        self.ensure_clinit(dex_pool, cur_dex, cls_desc, bridge, trace, depth)?;
         let instance = self.alloc_object(cls_desc.to_string());
-        if let Some(cls_def) = dex.find_class(cls_desc).cloned() {
-            if let Ok(data) = dex.parse_class_data(&cls_def) {
-                for m in data.direct_methods {
-                    if let Some(meta) = dex.methods.get(m.method_idx as usize) {
-                        let no_params = dex
-                            .protos
-                            .get(meta.proto_idx as usize)
-                            .map(|p| p.params.is_empty())
-                            .unwrap_or(false);
-                        if meta.name == "<init>" && no_params && m.code.is_some() {
-                            let _ = self.execute_method_depth(
-                                dex,
-                                &m,
-                                std::slice::from_ref(&instance),
-                                bridge,
-                                trace,
-                                depth + 1,
-                            )?;
-                            break;
-                        }
-                    }
-                }
+        let empty_params: [String; 0] = [];
+        if let (Some((target_dex, init_m)), _) = resolve_method_in_pool(
+            dex_pool,
+            cur_dex,
+            cls_desc,
+            "<init>",
+            Some(("V", &empty_params)),
+        ) {
+            if init_m.code.is_some() {
+                let _ = self.execute_method_depth(
+                    dex_pool,
+                    target_dex,
+                    &init_m,
+                    std::slice::from_ref(&instance),
+                    bridge,
+                    trace,
+                    depth + 1,
+                )?;
             }
         }
         Ok(instance)
@@ -484,7 +499,8 @@ impl DalvikVm {
 
     fn ensure_clinit(
         &mut self,
-        dex: &DexFile,
+        dex_pool: &[DexFile],
+        cur_dex: usize,
         class_desc: &str,
         bridge: &mut dyn DalvikHostBridge,
         trace: &mut VmExecutionTrace,
@@ -496,9 +512,19 @@ impl DalvikVm {
         if depth >= 24 {
             return Ok(());
         }
-        if let Ok((_, clinit)) = dex.find_method_in_class(class_desc, "<clinit>") {
+        if let (Some((target_dex, clinit)), _) =
+            resolve_method_in_pool(dex_pool, cur_dex, class_desc, "<clinit>", None)
+        {
             if clinit.code.is_some() {
-                let _ = self.execute_method_depth(dex, &clinit, &[], bridge, trace, depth + 1)?;
+                let _ = self.execute_method_depth(
+                    dex_pool,
+                    target_dex,
+                    &clinit,
+                    &[],
+                    bridge,
+                    trace,
+                    depth + 1,
+                )?;
             }
         }
         Ok(())
@@ -507,7 +533,8 @@ impl DalvikVm {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_invoke(
         &mut self,
-        dex: &DexFile,
+        dex_pool: &[DexFile],
+        cur_dex: usize,
         kind: InvokeKind,
         method_idx: u16,
         call_args: &[DalvikValue],
@@ -515,6 +542,7 @@ impl DalvikVm {
         trace: &mut VmExecutionTrace,
         depth: usize,
     ) -> Result<DalvikValue, DexError> {
+        let dex = &dex_pool[cur_dex];
         let Some(method_meta) = dex.methods.get(method_idx as usize).cloned() else {
             return Ok(DalvikValue::Void);
         };
@@ -529,23 +557,33 @@ impl DalvikVm {
         }
         trace.recent_calls.push(sig);
         if kind == InvokeKind::Static {
-            self.ensure_clinit(dex, &method_meta.class_type, bridge, trace, depth)?;
+            self.ensure_clinit(dex_pool, cur_dex, &method_meta.class_type, bridge, trace, depth)?;
         }
 
-        // 1. Tenta resolver método implementado dentro do próprio DEX:
+        let expected_sig = dex
+            .protos
+            .get(method_meta.proto_idx as usize)
+            .map(|p| (p.return_type.as_str(), p.params.as_slice()));
+
+        // 1. Tenta resolver método em todos os classes*.dex carregados (multi-DEX):
         //    - Para Virtual/Interface, prioriza a classe concreta do receptor (dispatch polimórfico real).
         //    - Para Direct/Static/Super (e fallback), usa a classe declarada no method_idx.
+        let mut ext_super: Option<String> = None;
         if matches!(kind, InvokeKind::Virtual | InvokeKind::Interface) {
             if let Some(DalvikValue::Object { class_name, .. }) = call_args.first() {
                 if class_name != &method_meta.class_type {
-                    if let Ok((_, target)) = dex.find_method_in_class_with_proto(
+                    let (found, sup) = resolve_method_in_pool(
+                        dex_pool,
+                        cur_dex,
                         class_name,
                         &method_meta.name,
-                        Some(method_meta.proto_idx),
-                    ) {
+                        expected_sig,
+                    );
+                    if let Some((target_dex, target)) = found {
                         if target.code.is_some() {
                             return self.execute_method_depth(
-                                dex,
+                                dex_pool,
+                                target_dex,
                                 &target,
                                 call_args,
                                 bridge,
@@ -554,17 +592,22 @@ impl DalvikVm {
                             );
                         }
                     }
+                    ext_super = sup;
                 }
             }
         }
-        if let Ok((_, target)) = dex.find_method_in_class_with_proto(
+        let (found_decl, sup_decl) = resolve_method_in_pool(
+            dex_pool,
+            cur_dex,
             &method_meta.class_type,
             &method_meta.name,
-            Some(method_meta.proto_idx),
-        ) {
+            expected_sig,
+        );
+        if let Some((target_dex, target)) = found_decl {
             if target.code.is_some() {
                 return self.execute_method_depth(
-                    dex,
+                    dex_pool,
+                    target_dex,
                     &target,
                     call_args,
                     bridge,
@@ -572,6 +615,9 @@ impl DalvikVm {
                     depth + 1,
                 );
             }
+        }
+        if ext_super.is_none() {
+            ext_super = sup_decl;
         }
 
         // 2. Reflexão básica Java (`Class.forName` / `Class.newInstance` / `Class.getConstructor` / `Constructor.newInstance`).
@@ -593,7 +639,7 @@ impl DalvikVm {
                 }
                 return Ok(ctor);
             }
-            return self.instantiate_class_zero_arg(dex, &cls_desc, bridge, trace, depth);
+            return self.instantiate_class_zero_arg(dex_pool, cur_dex, &cls_desc, bridge, trace, depth);
         }
         if method_meta.class_type == "Ljava/lang/reflect/Constructor;"
             && method_meta.name == "newInstance"
@@ -606,10 +652,10 @@ impl DalvikVm {
                     .unwrap_or_else(|| "Ljava/lang/Object;".into()),
                 _ => "Ljava/lang/Object;".into(),
             };
-            return self.instantiate_class_zero_arg(dex, &cls_desc, bridge, trace, depth);
+            return self.instantiate_class_zero_arg(dex_pool, cur_dex, &cls_desc, bridge, trace, depth);
         }
 
-        // 3. Delega para os stubs do Android Framework / JDK (com acesso a arrays Dalvik).
+        // 3. Delega para os stubs do Android Framework / JDK (incluindo fallback para superclasse externa como Enum/Activity).
         match bridge.on_invoke_with_arrays(
             kind,
             &method_meta.class_type,
@@ -619,6 +665,17 @@ impl DalvikVm {
         ) {
             HostCallOutcome::Handled(val) => Ok(val),
             HostCallOutcome::Unhandled => {
+                if let Some(ref sup) = ext_super {
+                    if let HostCallOutcome::Handled(val) = bridge.on_invoke_with_arrays(
+                        kind,
+                        sup,
+                        &method_meta.name,
+                        call_args,
+                        &mut self.arrays,
+                    ) {
+                        return Ok(val);
+                    }
+                }
                 let sig = dex.method_display(method_idx as u32);
                 if !trace.unhandled_calls.contains(&sig) && trace.unhandled_calls.len() < 64 {
                     trace.unhandled_calls.push(sig);
@@ -627,6 +684,46 @@ impl DalvikVm {
             }
         }
     }
+}
+
+fn resolve_method_in_pool(
+    dex_pool: &[DexFile],
+    preferred_dex: usize,
+    start_class: &str,
+    method_name: &str,
+    expected_sig: Option<(&str, &[String])>,
+) -> (Option<(usize, DexEncodedMethod)>, Option<String>) {
+    let mut current = Some(start_class.to_string());
+    let mut hops = 0usize;
+    let is_ctor_or_clinit = method_name == "<init>" || method_name == "<clinit>";
+    while let Some(cur_name) = current {
+        if hops > 16 {
+            break;
+        }
+        hops += 1;
+        let mut found_cls = None;
+        for idx in std::iter::once(preferred_dex).chain((0..dex_pool.len()).filter(|&i| i != preferred_dex)) {
+            if let Some(cls) = dex_pool[idx].find_class(&cur_name).cloned() {
+                if let Ok((_, m)) = dex_pool[idx].find_method_in_single_class_by_sig(
+                    &cur_name,
+                    method_name,
+                    expected_sig,
+                ) {
+                    return (Some((idx, m)), cls.superclass_name);
+                }
+                found_cls = Some(cls);
+                break;
+            }
+        }
+        let Some(cls) = found_cls else {
+            return (None, Some(cur_name));
+        };
+        if is_ctor_or_clinit {
+            return (None, cls.superclass_name);
+        }
+        current = cls.superclass_name;
+    }
+    (None, None)
 }
 
 fn find_catch_handler(

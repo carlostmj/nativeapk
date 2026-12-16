@@ -282,10 +282,117 @@ uint32_t patch_windows_fs_canary(uint8_t* code, size_t len) noexcept {
 #endif
 }
 
+NaElfInspectReport inspect_elf32(const uint8_t* data, size_t len) noexcept {
+    NaElfInspectReport rep{};
+    if (!data || len < sizeof(Elf32Ehdr)) {
+        rep.status = NA_ELF_INVALID_BOUNDS;
+        return rep;
+    }
+    const auto* eh = reinterpret_cast<const Elf32Ehdr*>(data);
+    if (eh->e_phoff + static_cast<uint64_t>(eh->e_phnum) * eh->e_phentsize > len ||
+        eh->e_phentsize < sizeof(Elf32Phdr)) {
+        rep.status = NA_ELF_INVALID_BOUNDS;
+        return rep;
+    }
+
+    uint32_t min_va = UINT32_MAX;
+    uint32_t max_va = 0;
+    std::vector<const Elf32Phdr*> loads;
+    const Elf32Phdr* dyn_phdr = nullptr;
+    for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+        const auto* ph = reinterpret_cast<const Elf32Phdr*>(
+            data + eh->e_phoff + static_cast<size_t>(i) * eh->e_phentsize);
+        const auto pt = static_cast<SegmentType>(ph->p_type);
+        if (pt == SegmentType::Load) {
+            if (ph->p_offset + ph->p_filesz > len || ph->p_memsz < ph->p_filesz) {
+                rep.status = NA_ELF_INVALID_BOUNDS;
+                return rep;
+            }
+            min_va = std::min(min_va, ph->p_vaddr & ~0xFFFu);
+            max_va = std::max(max_va, (ph->p_vaddr + ph->p_memsz + 0xFFFu) & ~0xFFFu);
+            loads.push_back(ph);
+        } else if (pt == SegmentType::Dynamic) {
+            dyn_phdr = ph;
+        }
+    }
+    if (loads.empty() || max_va <= min_va) {
+        rep.status = NA_ELF_INVALID_BOUNDS;
+        return rep;
+    }
+
+    auto va_ptr32 = [&](uint32_t va, size_t* avail_out) -> const uint8_t* {
+        for (const auto* ph : loads) {
+            if (va >= ph->p_vaddr && va < ph->p_vaddr + ph->p_filesz) {
+                const uint32_t delta = va - ph->p_vaddr;
+                if (avail_out) *avail_out = static_cast<size_t>(ph->p_filesz - delta);
+                return data + ph->p_offset + delta;
+            }
+        }
+        if (avail_out) *avail_out = 0;
+        return nullptr;
+    };
+
+    rep.status = NA_ELF_OK;
+    rep.arch = map_machine(eh->e_machine);
+    rep.elf_type = eh->e_type;
+    rep.load_segment_count = static_cast<uint32_t>(loads.size());
+    rep.virtual_span = static_cast<uint64_t>(max_va - min_va);
+
+    uint32_t symtab_va = 0, strtab_va = 0, strsz = 0, hash_va = 0;
+    uint32_t syment = sizeof(Elf32Sym);
+    if (dyn_phdr && dyn_phdr->p_offset + dyn_phdr->p_filesz <= len) {
+        const size_t cnt = dyn_phdr->p_filesz / sizeof(Elf32Dyn);
+        const auto* entries = reinterpret_cast<const Elf32Dyn*>(data + dyn_phdr->p_offset);
+        for (size_t i = 0; i < cnt && entries[i].d_tag != 0; ++i) {
+            switch (static_cast<DynTag>(entries[i].d_tag)) {
+            case DynTag::Needed: ++rep.needed_lib_count; break;
+            case DynTag::StrTab: strtab_va = entries[i].d_val; break;
+            case DynTag::StrSz: strsz = entries[i].d_val; break;
+            case DynTag::SymTab: symtab_va = entries[i].d_val; break;
+            case DynTag::SymEnt: if (entries[i].d_val >= sizeof(Elf32Sym)) syment = entries[i].d_val; break;
+            case DynTag::Hash: hash_va = entries[i].d_val; break;
+            default: break;
+            }
+        }
+    }
+
+    uint32_t sym_count = 0;
+    if (hash_va != 0) {
+        size_t avail = 0;
+        if (const uint8_t* p = va_ptr32(hash_va, &avail); p && avail >= 8) {
+            sym_count = reinterpret_cast<const uint32_t*>(p)[1];
+        }
+    } else if (symtab_va != 0 && strtab_va > symtab_va) {
+        sym_count = (strtab_va - symtab_va) / syment;
+    }
+    rep.dynamic_symbol_count = sym_count;
+
+    size_t sym_avail = 0, str_avail = 0;
+    const uint8_t* sym_ptr = va_ptr32(symtab_va, &sym_avail);
+    const char* str_ptr = reinterpret_cast<const char*>(va_ptr32(strtab_va, &str_avail));
+    if (sym_ptr && str_ptr) {
+        const size_t safe_syms = std::min<size_t>(sym_count, sym_avail / syment);
+        const size_t str_limit = strsz > 0 ? std::min<size_t>(strsz, str_avail) : str_avail;
+        for (size_t i = 0; i < safe_syms; ++i) {
+            const auto* sym = reinterpret_cast<const Elf32Sym*>(sym_ptr + i * syment);
+            if (sym->st_shndx == 0 || sym->st_name >= str_limit) continue;
+            const std::string_view name(str_ptr + sym->st_name);
+            if (name == "JNI_OnLoad") rep.has_jni_onload = 1;
+            else if (name.rfind("Java_", 0) == 0) ++rep.jni_export_count;
+        }
+    }
+    return rep;
+}
+
 } // namespace
 
 extern "C" NaElfInspectReport na_native_inspect_elf(const uint8_t* data, size_t len) {
     NaElfInspectReport rep{};
+    if (data && len >= 16 && data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' &&
+        data[4] == static_cast<uint8_t>(ElfClass::Elf32) &&
+        data[5] == static_cast<uint8_t>(ElfDataEncoding::LittleEndian)) {
+        return inspect_elf32(data, len);
+    }
     const ParsedElf64 parsed = parse_elf64_headers(data, len);
     if (parsed.status != NA_ELF_OK) {
         rep.status = parsed.status;

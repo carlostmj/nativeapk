@@ -202,6 +202,37 @@ impl DexFile {
         Err(DexError::MethodNotFound(format!("{class_name}.{method_name}")))
     }
 
+    pub fn find_method_in_single_class_by_sig(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        expected_sig: Option<(&str, &[String])>,
+    ) -> Result<(DexClassDef, DexEncodedMethod), DexError> {
+        let cls = self
+            .find_class(class_name)
+            .ok_or_else(|| DexError::ClassNotFound(class_name.to_string()))?
+            .clone();
+        let data = self.parse_class_data(&cls)?;
+        for m in data.direct_methods.into_iter().chain(data.virtual_methods) {
+            if let Some(meta) = self.methods.get(m.method_idx as usize) {
+                if meta.name == method_name {
+                    let sig_ok = match expected_sig {
+                        None => true,
+                        Some((ret, params)) => self
+                            .protos
+                            .get(meta.proto_idx as usize)
+                            .map(|p| p.return_type == ret && p.params.as_slice() == params)
+                            .unwrap_or(false),
+                    };
+                    if sig_ok {
+                        return Ok((cls, m));
+                    }
+                }
+            }
+        }
+        Err(DexError::MethodNotFound(format!("{class_name}.{method_name}")))
+    }
+
     pub fn method_display(&self, method_idx: u32) -> String {
         match self.methods.get(method_idx as usize) {
             Some(m) => {

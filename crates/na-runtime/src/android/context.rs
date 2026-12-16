@@ -38,7 +38,10 @@ impl ContextClass {
         match desc {
             "Landroid/content/Context;"
             | "Landroid/content/ContextWrapper;"
-            | "Landroid/view/ContextThemeWrapper;" => Self::Context,
+            | "Landroid/view/ContextThemeWrapper;"
+            | "Landroid/app/Activity;"
+            | "Landroidx/appcompat/app/AppCompatActivity;"
+            | "Landroidx/activity/ComponentActivity;" => Self::Context,
             "Landroid/content/pm/PackageManager;" => Self::PackageManager,
             "Landroid/content/pm/PackageInfo;" => Self::PackageInfo,
             "Landroid/content/pm/ApplicationInfo;" => Self::ApplicationInfo,
@@ -54,12 +57,14 @@ impl ContextClass {
             "Landroid/opengl/GLSurfaceView;" => Self::GLSurfaceView,
             "Landroid/media/AudioManager;" => Self::AudioManager,
             "Landroid/media/AudioAttributes$Builder;"
-            | "Landroid/media/SoundPool$Builder;" => Self::MediaBuilder,
+            | "Landroid/media/SoundPool$Builder;"
+            | "Landroid/app/AlertDialog$Builder;" => Self::MediaBuilder,
             "Landroid/os/VibratorManager;"
             | "Landroid/os/Vibrator;"
             | "Landroid/os/HandlerThread;"
             | "Landroid/media/SoundPool;"
             | "Landroid/content/res/AssetFileDescriptor;"
+            | "Landroid/telephony/PhoneStateListener;"
             | "Landroid/hardware/display/DisplayManager;"
             | "Landroid/window/OnBackInvokedDispatcher;" => Self::HardwareService,
             "Landroid/content/SharedPreferences;" => Self::SharedPreferences,
@@ -212,6 +217,7 @@ impl ContextState {
             "getSharedPreferences" => obj("Landroid/content/SharedPreferences;", 2011),
             "getSystemService" => obj("Landroid/view/WindowManager;", 2002),
             "getFilesDir" | "getCacheDir" | "getExternalFilesDir" => obj("Ljava/io/File;", 2012),
+            "getComponentName" => obj("Landroid/content/ComponentName;", 2016),
             "startActivity" => {
                 self.started_intents.push("startActivity".into());
                 HostCallOutcome::Handled(DalvikValue::Void)

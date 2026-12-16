@@ -66,6 +66,8 @@ impl FrameworkClass {
             "Landroid/widget/TextView;" => Self::TextView,
             "Landroid/view/View;"
             | "Landroid/view/ViewGroup;"
+            | "Landroid/view/SurfaceView;"
+            | "Landroid/widget/FrameLayout;"
             | "Landroid/widget/FrameLayout$LayoutParams;" => Self::View,
             "Landroid/view/ViewConfiguration;" => Self::ViewConfiguration,
             "Ljava/lang/StringBuilder;" => Self::StringBuilder,
@@ -199,9 +201,16 @@ impl FrameworkState {
             | "finish"
             | "runOnUiThread"
             | "setRequestedOrientation"
+            | "setIntent"
             | "setVolumeControlStream" => HostCallOutcome::Handled(DalvikValue::Void),
             "requestWindowFeature" => HostCallOutcome::Handled(DalvikValue::Int(1)),
-            "isInMultiWindowMode" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+            "isInMultiWindowMode" | "getRequestedOrientation" => {
+                HostCallOutcome::Handled(DalvikValue::Int(0))
+            }
+            "getIntent" => HostCallOutcome::Handled(DalvikValue::Object {
+                id: 2015,
+                class_name: "Landroid/content/Intent;".into(),
+            }),
             "getOnBackInvokedDispatcher" => HostCallOutcome::Handled(DalvikValue::Object {
                 id: 2021,
                 class_name: "Landroid/window/OnBackInvokedDispatcher;".into(),

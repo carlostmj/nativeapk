@@ -166,10 +166,23 @@ pub struct ActivityLaunchReport {
 
 /// Sessão ativa da Mini VM Dalvik mantendo estado entre `onCreate` e callbacks gráficos `GLSurfaceView`.
 pub struct DalvikSession {
-    dex: DexFile,
+    dexes: Vec<DexFile>,
     vm: DalvikVm,
     bridge: AndroidFrameworkBridge,
     trace: VmExecutionTrace,
+}
+
+fn find_method_across_dexes(
+    dexes: &[DexFile],
+    class_name: &str,
+    method_name: &str,
+) -> Option<(usize, na_dex::DexEncodedMethod)> {
+    for (idx, dex) in dexes.iter().enumerate() {
+        if let Ok((_, m)) = dex.find_method_in_class_with_proto(class_name, method_name, None) {
+            return Some((idx, m));
+        }
+    }
+    None
 }
 
 impl DalvikSession {
@@ -218,14 +231,11 @@ impl DalvikSession {
             class_name: "Ljavax/microedition/khronos/egl/EGLConfig;".into(),
         };
         let before = self.trace.instructions_executed;
-        if let Ok((_, m)) = self.dex.find_method_in_class_with_proto(
-            class_name,
-            "onSurfaceCreated",
-            None,
-        ) {
+        if let Some((didx, m)) = find_method_across_dexes(&self.dexes, class_name, "onSurfaceCreated") {
             self.vm
-                .execute_method(
-                    &self.dex,
+                .execute_method_multi(
+                    &self.dexes,
+                    didx,
                     &m,
                     &[renderer.clone(), gl10.clone(), cfg],
                     &mut self.bridge,
@@ -233,14 +243,11 @@ impl DalvikSession {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        if let Ok((_, m)) = self.dex.find_method_in_class_with_proto(
-            class_name,
-            "onSurfaceChanged",
-            None,
-        ) {
+        if let Some((didx, m)) = find_method_across_dexes(&self.dexes, class_name, "onSurfaceChanged") {
             self.vm
-                .execute_method(
-                    &self.dex,
+                .execute_method_multi(
+                    &self.dexes,
+                    didx,
                     &m,
                     &[
                         renderer,
@@ -270,13 +277,11 @@ impl DalvikSession {
         };
         let before = self.trace.instructions_executed;
         self.vm.max_steps = self.trace.instructions_executed.saturating_add(200_000);
-        if let Ok((_, m)) = self
-            .dex
-            .find_method_in_class_with_proto(class_name, "onDrawFrame", None)
-        {
+        if let Some((didx, m)) = find_method_across_dexes(&self.dexes, class_name, "onDrawFrame") {
             self.vm
-                .execute_method(
-                    &self.dex,
+                .execute_method_multi(
+                    &self.dexes,
+                    didx,
                     &m,
                     &[renderer, gl10],
                     &mut self.bridge,
@@ -335,7 +340,7 @@ pub fn start_dalvik_session(
         ..Default::default()
     };
 
-    for dex in dex_files {
+    for (main_idx, dex) in dex_files.iter().enumerate() {
         if dex.find_class(main_activity).is_none() {
             continue;
         }
@@ -353,8 +358,9 @@ pub fn start_dalvik_session(
 
         let activity_obj = vm.alloc_object(DexFile::to_descriptor(main_activity));
         if let Ok((_, init_m)) = dex.find_method_in_class(main_activity, "<init>") {
-            if let Err(e) = vm.execute_method(
-                dex,
+            if let Err(e) = vm.execute_method_multi(
+                dex_files,
+                main_idx,
                 &init_m,
                 std::slice::from_ref(&activity_obj),
                 &mut bridge,
@@ -364,11 +370,12 @@ pub fn start_dalvik_session(
             }
         }
 
-        match dex.find_method_in_class(main_activity, "onCreate") {
-            Ok((_, on_create)) => {
+        match find_method_across_dexes(dex_files, main_activity, "onCreate") {
+            Some((oc_dex, on_create)) => {
                 report.executed = true;
-                if let Err(e) = vm.execute_method(
-                    dex,
+                if let Err(e) = vm.execute_method_multi(
+                    dex_files,
+                    oc_dex,
                     &on_create,
                     &[activity_obj, DalvikValue::Null],
                     &mut bridge,
@@ -377,8 +384,8 @@ pub fn start_dalvik_session(
                     report.error = Some(e.to_string());
                 }
             }
-            Err(e) => {
-                report.error = Some(e.to_string());
+            None => {
+                report.error = Some(format!("{main_activity}.onCreate não encontrado"));
             }
         }
 
@@ -395,7 +402,7 @@ pub fn start_dalvik_session(
         report.recent_calls = trace.recent_calls.clone();
 
         let session = DalvikSession {
-            dex: dex.clone(),
+            dexes: dex_files.to_vec(),
             vm,
             bridge,
             trace,

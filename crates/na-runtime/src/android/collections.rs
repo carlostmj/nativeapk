@@ -27,6 +27,7 @@ pub enum JdkClass {
     Math,
     BoxedNumber,
     Arrays,
+    Collections,
     NioBuffer,
     IoWriter,
     Runnable,
@@ -38,12 +39,14 @@ impl JdkClass {
         match desc {
             "Ljava/lang/String;" => Self::String,
             "Ljava/util/HashMap;"
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
             | "Ljava/util/AbstractMap;"
             | "Ljava/util/WeakHashMap;"
             | "Ljava/util/LinkedHashMap;" => Self::HashMap,
             "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => Self::HashSet,
             "Ljava/util/ArrayList;"
             | "Ljava/util/LinkedList;"
+            | "Ljava/util/concurrent/ConcurrentLinkedQueue;"
             | "Ljava/util/List;"
             | "Ljava/util/Collection;"
             | "Ljava/util/Set;"
@@ -52,7 +55,8 @@ impl JdkClass {
             "Ljava/util/Iterator;" => Self::Iterator,
             "Ljava/util/concurrent/CopyOnWriteArraySet;" => Self::CopyOnWriteArraySet,
             "Ljava/util/concurrent/atomic/AtomicReference;" => Self::AtomicReference,
-            "Ljava/util/concurrent/atomic/AtomicInteger;" => Self::AtomicInteger,
+            "Ljava/util/concurrent/atomic/AtomicInteger;"
+            | "Ljava/util/concurrent/atomic/AtomicBoolean;" => Self::AtomicInteger,
             "Ljava/util/concurrent/SynchronousQueue;"
             | "Ljava/util/concurrent/ThreadPoolExecutor;"
             | "Ljava/util/concurrent/Executor;" => Self::Executor,
@@ -77,8 +81,10 @@ impl JdkClass {
             | "Ljava/lang/Integer;"
             | "Ljava/lang/Boolean;"
             | "Ljava/lang/Float;"
+            | "Ljava/lang/Double;"
             | "Ljava/lang/Character;" => Self::BoxedNumber,
             "Ljava/util/Arrays;" => Self::Arrays,
+            "Ljava/util/Collections;" => Self::Collections,
             "Ljava/nio/ByteBuffer;"
             | "Ljava/nio/ByteOrder;"
             | "Ljava/nio/IntBuffer;"
@@ -148,6 +154,7 @@ impl JdkStore {
             JdkClass::Math => handle_math(method_name, args),
             JdkClass::BoxedNumber => handle_boxed_number(method_name, args),
             JdkClass::Arrays => handle_arrays(method_name, args),
+            JdkClass::Collections => self.handle_collections(method_name),
             JdkClass::NioBuffer => self.handle_nio_buffer(class_desc, method_name, args),
             JdkClass::IoWriter => handle_io_writer(method_name, args),
             JdkClass::Runnable => HostCallOutcome::Handled(DalvikValue::Void),
@@ -295,6 +302,25 @@ impl JdkStore {
             "isEmpty" => {
                 let empty = self.sets.get(&id).map(|s| s.is_empty()).unwrap_or(true);
                 HostCallOutcome::Handled(DalvikValue::Int(i32::from(empty)))
+            }
+            "iterator" => {
+                let snapshot: Vec<DalvikValue> = self
+                    .sets
+                    .get(&id)
+                    .map(|s| s.iter().cloned().map(DalvikValue::String).collect())
+                    .unwrap_or_default();
+                let iter_id = self.alloc_id();
+                self.iterators.insert(iter_id, (snapshot, 0));
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: iter_id,
+                    class_name: "Ljava/util/Iterator;".into(),
+                })
+            }
+            "clear" => {
+                if let Some(s) = self.sets.get_mut(&id) {
+                    s.clear();
+                }
+                HostCallOutcome::Handled(DalvikValue::Void)
             }
             _ => HostCallOutcome::Unhandled,
         }
@@ -511,6 +537,33 @@ impl JdkStore {
         }
     }
 
+    fn handle_collections(&mut self, method_name: &str) -> HostCallOutcome {
+        let id = self.alloc_id();
+        match method_name {
+            "newSetFromMap" | "emptySet" | "singleton" | "unmodifiableSet" => {
+                self.sets.insert(id, BTreeSet::new());
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: "Ljava/util/Set;".into(),
+                })
+            }
+            "emptyMap" | "unmodifiableMap" => {
+                self.maps.insert(id, BTreeMap::new());
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: "Ljava/util/Map;".into(),
+                })
+            }
+            _ => {
+                self.lists.insert(id, Vec::new());
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: "Ljava/util/List;".into(),
+                })
+            }
+        }
+    }
+
     fn handle_nio_buffer(
         &mut self,
         class_desc: &str,
@@ -657,7 +710,11 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
             id: 9002,
             class_name: "[Ljava/lang/StackTraceElement;".into(),
         }),
-        "start" => HostCallOutcome::Handled(DalvikValue::Void),
+        "start" | "<init>" | "setDefaultUncaughtExceptionHandler" => {
+            HostCallOutcome::Handled(DalvikValue::Void)
+        }
+        "getDefaultUncaughtExceptionHandler" => HostCallOutcome::Handled(DalvikValue::Null),
+        "getId" => HostCallOutcome::Handled(DalvikValue::Long(1)),
         _ => HostCallOutcome::Unhandled,
     }
 }
