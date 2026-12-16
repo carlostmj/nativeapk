@@ -11,7 +11,7 @@ pub mod vm;
 pub use error::DexError;
 pub use file::{
     DexClassData, DexClassDef, DexCodeItem, DexEncodedField, DexEncodedMethod, DexFieldId,
-    DexFile, DexMethodId, DexProto,
+    DexFile, DexMethodId, DexProto, ACC_NATIVE,
 };
 pub use header::{is_valid_dex_magic, parse_dex_header, DexHeaderSummary, DEX_HEADER_SIZE};
 pub use opcode::{

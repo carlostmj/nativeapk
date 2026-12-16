@@ -3,6 +3,7 @@ use crate::header::{parse_dex_header, DexHeaderSummary};
 use crate::uleb128::{read_mutf8_string, read_uleb128};
 
 const NO_INDEX: u32 = 0xFFFF_FFFF;
+pub const ACC_NATIVE: u32 = 0x0100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexProto {
@@ -61,6 +62,12 @@ pub struct DexEncodedMethod {
     pub method_idx: u32,
     pub access_flags: u32,
     pub code: Option<DexCodeItem>,
+}
+
+impl DexEncodedMethod {
+    pub const fn is_native(&self) -> bool {
+        (self.access_flags & ACC_NATIVE) != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

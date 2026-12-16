@@ -3,6 +3,8 @@ use std::fmt;
 
 use na_dex::{DalvikValue, HostCallOutcome};
 
+use crate::ffi::{call_jni_onload, find_elf_export, load_elf_x86_64_bytes, ElfStatus};
+
 /// Nível de log do `android.util.Log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidLogLevel {
@@ -84,11 +86,30 @@ pub struct FrameworkState {
     pub logs: Vec<AndroidLogEntry>,
     pub ui_elements: Vec<RenderedUiElement>,
     pub loaded_libraries: Vec<String>,
+    pub loaded_elf_modules: Vec<u32>,
+    pub resolved_jni_exports: Vec<String>,
+    available_native_libs: BTreeMap<String, Vec<u8>>,
     text_views: BTreeMap<u32, String>,
     string_builders: BTreeMap<u32, String>,
 }
 
 impl FrameworkState {
+    pub fn set_available_native_libs(&mut self, libs: BTreeMap<String, Vec<u8>>) {
+        self.available_native_libs = libs;
+    }
+
+    pub fn try_resolve_native_jni(&self, class_desc: &str, method_name: &str) -> Option<(u32, u64, String)> {
+        if self.loaded_elf_modules.is_empty() {
+            return None;
+        }
+        let symbol = jni_mangle(class_desc, method_name);
+        for &module_id in &self.loaded_elf_modules {
+            if let Some(addr) = find_elf_export(module_id, &symbol) {
+                return Some((module_id, addr, symbol));
+            }
+        }
+        None
+    }
     pub fn handle_invoke(
         &mut self,
         class_desc: &str,
@@ -199,7 +220,17 @@ impl FrameworkState {
             "loadLibrary" => {
                 let lib = args.first().map(DalvikValue::as_display).unwrap_or_default();
                 if !lib.is_empty() {
-                    self.loaded_libraries.push(lib);
+                    self.loaded_libraries.push(lib.clone());
+                    let so_name = format!("lib{lib}.so");
+                    if let Some(bytes) = self.available_native_libs.get(&so_name) {
+                        let loaded = load_elf_x86_64_bytes(bytes);
+                        if loaded.status == ElfStatus::Ok {
+                            self.loaded_elf_modules.push(loaded.module_id);
+                            if loaded.has_jni_onload {
+                                let _ = call_jni_onload(loaded.module_id);
+                            }
+                        }
+                    }
                 }
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
@@ -208,4 +239,30 @@ impl FrameworkState {
             _ => HostCallOutcome::Unhandled,
         }
     }
+}
+
+/// Gera o nome C mangled padrão JNI (`Java_pkg_Class_method`).
+pub fn jni_mangle(class_desc: &str, method_name: &str) -> String {
+    let trimmed = class_desc
+        .strip_prefix('L')
+        .unwrap_or(class_desc)
+        .strip_suffix(';')
+        .unwrap_or(class_desc);
+    let mut out = String::from("Java_");
+    for ch in trimmed.chars() {
+        match ch {
+            '/' => out.push('_'),
+            '_' => out.push_str("_1"),
+            c => out.push(c),
+        }
+    }
+    out.push('_');
+    for ch in method_name.chars() {
+        if ch == '_' {
+            out.push_str("_1");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

@@ -337,10 +337,12 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
         rep.status = parsed.status;
         return rep;
     }
-    if (map_machine(parsed.ehdr->e_machine) != NA_ELF_ARCH_X86_64) {
+    const NaElfArch elf_arch = map_machine(parsed.ehdr->e_machine);
+    if (elf_arch != NA_ELF_ARCH_X86_64 && elf_arch != NA_ELF_ARCH_AARCH64) {
         rep.status = NA_ELF_UNSUPPORTED_ARCH;
         return rep;
     }
+    const ElfMachine machine = static_cast<ElfMachine>(parsed.ehdr->e_machine);
 
     const uint64_t span = parsed.max_vaddr - parsed.min_vaddr;
     void* base_ptr = alloc_rw_memory(static_cast<size_t>(span));
@@ -382,19 +384,20 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
                 return false;
             }
             auto* slot = reinterpret_cast<uint64_t*>(load_bias + r.r_offset);
-            const auto rtype = static_cast<RelocX64>(elf64_r_type(r.r_info));
+            const UnifiedRelocKind rkind = classify_reloc(machine, elf64_r_type(r.r_info));
             const uint32_t rsym = elf64_r_sym(r.r_info);
 
-            switch (rtype) {
-            case RelocX64::None:
+            switch (rkind) {
+            case UnifiedRelocKind::None:
+            case UnifiedRelocKind::Copy:
+            case UnifiedRelocKind::Unknown:
                 break;
-            case RelocX64::Relative:
+            case UnifiedRelocKind::Relative:
                 *slot = load_bias + static_cast<uint64_t>(r.r_addend);
                 ++rep.relocations_applied;
                 break;
-            case RelocX64::GlobDat:
-            case RelocX64::JumpSlot:
-            case RelocX64::Abs64: {
+            case UnifiedRelocKind::SymbolSlot:
+            case UnifiedRelocKind::SymbolAbs64: {
                 uint64_t sym_addr = 0;
                 if (syms && strs && rsym < sym_count) {
                     const auto& sym = syms[rsym];
@@ -411,7 +414,7 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
                         }
                     }
                 }
-                if (rtype == RelocX64::Abs64) {
+                if (rkind == UnifiedRelocKind::SymbolAbs64) {
                     *slot = sym_addr + static_cast<uint64_t>(r.r_addend);
                 } else {
                     *slot = sym_addr;
@@ -419,8 +422,6 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
                 ++rep.relocations_applied;
                 break;
             }
-            case RelocX64::Copy:
-                break;
             }
         }
         return true;
@@ -449,15 +450,17 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
     for (const auto* ph : parsed.loads) {
         const uint64_t seg_start = align_down(ph->p_vaddr);
         const uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz);
-        if ((ph->p_flags & kPfX) != 0) {
-            rep.fs_canary_patches += patch_windows_fs_canary(
-                base_bytes + (ph->p_vaddr - parsed.min_vaddr),
-                static_cast<size_t>(ph->p_filesz));
+        if (elf_arch == NA_ELF_ARCH_X86_64) {
+            if ((ph->p_flags & kPfX) != 0) {
+                rep.fs_canary_patches += patch_windows_fs_canary(
+                    base_bytes + (ph->p_vaddr - parsed.min_vaddr),
+                    static_cast<size_t>(ph->p_filesz));
+            }
+            protect_segment(
+                reinterpret_cast<void*>(load_bias + seg_start),
+                static_cast<size_t>(seg_end - seg_start),
+                ph->p_flags);
         }
-        protect_segment(
-            reinterpret_cast<void*>(load_bias + seg_start),
-            static_cast<size_t>(seg_end - seg_start),
-            ph->p_flags);
     }
 
     {

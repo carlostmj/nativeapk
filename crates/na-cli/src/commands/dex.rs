@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use na_apk::{inspect_apk_file, read_apk_dex_blobs};
+use na_apk::{inspect_apk_file, read_apk_dex_blobs, read_apk_native_libs, AndroidAbi};
 use na_dex::DexFile;
-use na_runtime::{run_activity_on_create, RenderedUiElement};
+use na_runtime::{run_activity_on_create_with_libs, RenderedUiElement};
 
 pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
     let meta = inspect_apk_file(apk_path).map_err(|e| e.to_string())?;
@@ -52,8 +53,20 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
 
         if run_vm {
             println!("--- Executando {main_act}.onCreate na Mini VM Dalvik ---");
-            let report = run_activity_on_create(&parsed_dexes, main_act);
+            let libs: BTreeMap<String, Vec<u8>> =
+                read_apk_native_libs(apk_path, Some(&AndroidAbi::X86_64))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, name, bytes)| (name, bytes))
+                    .collect();
+            let report = run_activity_on_create_with_libs(&parsed_dexes, main_act, libs);
             println!("Executado: {} | Instruções: {}", report.executed, report.instructions_executed);
+            if !report.loaded_elf_modules.is_empty() {
+                println!(
+                    "Libs carregadas via System.loadLibrary: {:?} (ELF IDs: {:?})",
+                    report.loaded_libraries, report.loaded_elf_modules
+                );
+            }
             if let Some(err) = report.error {
                 println!("Nota/Erro VM: {err}");
             }

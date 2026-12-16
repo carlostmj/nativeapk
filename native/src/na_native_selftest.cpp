@@ -87,13 +87,15 @@ int main() {
     assert(gpu.vendor != nullptr);
     assert(gpu.renderer != nullptr);
 
-    // Teste do decodificador + executor ARM64:
-    // MOVZ X0, #10 (0xD2800140)
-    // ADD  X0, X0, #32 (0x91008000)
-    // RET  (0xD65F03C0)
-    const uint32_t arm64_prog[] = {0xD2800140u, 0x91008000u, 0xD65F03C0u};
+    // Teste do decodificador + executor ARM64 (com stack STP/LDP, BL e SUBS/B.NE):
+    // 0: STP X29, X30, [SP, #-16]! (0xA9BF7BFD)
+    // 4: MOVZ X0, #10 (0xD2800140)
+    // 8: ADD  X0, X0, #32 (0x91008000)
+    // 12: LDP X29, X30, [SP], #16 (0xA8C17BFD)
+    // 16: RET (0xD65F03C0)
+    const uint32_t arm64_prog[] = {0xA9BF7BFDu, 0xD2800140u, 0x91008000u, 0xA8C17BFDu, 0xD65F03C0u};
     na::arm64::Arm64CpuState cpu{};
-    const uint64_t arm64_ret = na::arm64::execute_snippet(arm64_prog, 3, cpu);
+    const uint64_t arm64_ret = na::arm64::execute_snippet(arm64_prog, 5, cpu);
     assert(arm64_ret == 42);
 
     std::cout << "[na_native_selftest] ABI v" << info.abi_version

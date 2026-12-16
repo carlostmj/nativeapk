@@ -1,6 +1,8 @@
 pub mod collections;
 pub mod framework;
 
+use std::collections::BTreeMap;
+
 use na_dex::{
     DalvikHostBridge, DalvikValue, DalvikVm, DexFile, HostCallOutcome, InvokeKind, VmExecutionTrace,
 };
@@ -35,7 +37,21 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         args: &[DalvikValue],
     ) -> HostCallOutcome {
         match self.framework.handle_invoke(class_desc, method_name, args) {
-            HostCallOutcome::Unhandled => self.jdk.handle_invoke(class_desc, method_name, args),
+            HostCallOutcome::Unhandled => match self.jdk.handle_invoke(class_desc, method_name, args) {
+                HostCallOutcome::Unhandled => {
+                    if let Some((mod_id, addr, sym)) =
+                        self.framework.try_resolve_native_jni(class_desc, method_name)
+                    {
+                        self.framework
+                            .resolved_jni_exports
+                            .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x})"));
+                        HostCallOutcome::Handled(DalvikValue::Void)
+                    } else {
+                        HostCallOutcome::Unhandled
+                    }
+                }
+                handled => handled,
+            },
             handled => handled,
         }
     }
@@ -49,12 +65,23 @@ pub struct ActivityLaunchReport {
     pub logs: Vec<AndroidLogEntry>,
     pub ui_elements: Vec<RenderedUiElement>,
     pub loaded_libraries: Vec<String>,
+    pub loaded_elf_modules: Vec<u32>,
+    pub resolved_jni_exports: Vec<String>,
     pub unhandled_calls: Vec<String>,
     pub error: Option<String>,
 }
 
 /// Tenta instanciar `main_activity` e executar `onCreate(null)` nos `DexFile` fornecidos.
 pub fn run_activity_on_create(dex_files: &[DexFile], main_activity: &str) -> ActivityLaunchReport {
+    run_activity_on_create_with_libs(dex_files, main_activity, BTreeMap::new())
+}
+
+/// Executa `onCreate(null)` permitindo que `System.loadLibrary` carregue `.so` `x86_64` do APK.
+pub fn run_activity_on_create_with_libs(
+    dex_files: &[DexFile],
+    main_activity: &str,
+    native_libs: BTreeMap<String, Vec<u8>>,
+) -> ActivityLaunchReport {
     let mut report = ActivityLaunchReport {
         main_activity: main_activity.to_string(),
         ..Default::default()
@@ -66,6 +93,7 @@ pub fn run_activity_on_create(dex_files: &[DexFile], main_activity: &str) -> Act
         }
         let mut vm = DalvikVm::default();
         let mut bridge = AndroidFrameworkBridge::default();
+        bridge.framework.set_available_native_libs(native_libs);
         let mut trace = VmExecutionTrace::default();
 
         let activity_obj = vm.alloc_object(DexFile::to_descriptor(main_activity));
@@ -103,6 +131,8 @@ pub fn run_activity_on_create(dex_files: &[DexFile], main_activity: &str) -> Act
         report.logs = bridge.framework.logs;
         report.ui_elements = bridge.framework.ui_elements;
         report.loaded_libraries = bridge.framework.loaded_libraries;
+        report.loaded_elf_modules = bridge.framework.loaded_elf_modules;
+        report.resolved_jni_exports = bridge.framework.resolved_jni_exports;
         report.unhandled_calls = trace.unhandled_calls;
         return report;
     }

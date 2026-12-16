@@ -5,15 +5,16 @@ pub mod android;
 pub mod ffi;
 
 pub use android::{
-    run_activity_on_create, ActivityLaunchReport, AndroidFrameworkBridge, AndroidLogEntry,
-    AndroidLogLevel, FrameworkClass, JdkClass, RenderedUiElement,
+    run_activity_on_create, run_activity_on_create_with_libs, ActivityLaunchReport,
+    AndroidFrameworkBridge, AndroidLogEntry, AndroidLogLevel, FrameworkClass, JdkClass,
+    RenderedUiElement,
 };
 pub use ffi::{
-    call_jni_onload, gl_attach_window, gl_detach_window, gl_render_frame, inspect_arm64_elf_bytes,
-    inspect_elf_bytes, load_elf_x86_64_bytes, probe_gpu_opengl, query_native_core,
-    smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch, ElfInspectReport, ElfLoadReport,
-    ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs, JniCallReport, NativeCoreInfo,
-    SubsystemState,
+    call_jni_onload, find_elf_export, gl_attach_window, gl_detach_window, gl_render_frame,
+    inspect_arm64_elf_bytes, inspect_elf_bytes, load_elf_x86_64_bytes, probe_gpu_opengl,
+    query_native_core, smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch, ElfInspectReport,
+    ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs, JniCallReport,
+    NativeCoreInfo, SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,5 +104,52 @@ mod tests {
             bridge.ui_elements(),
             &[RenderedUiElement::TextLabel("Olá do APK!".into())]
         );
+    }
+
+    #[test]
+    fn system_load_library_triggers_elf_loader_and_jni_mangle() {
+        use na_dex::{DalvikHostBridge, DalvikValue, InvokeKind};
+
+        assert_eq!(
+            android::framework::jni_mangle("Lcom/badlogic/gdx/utils/BufferUtils;", "freeMemory"),
+            "Java_com_badlogic_gdx_utils_BufferUtils_freeMemory"
+        );
+
+        // ELF64 x86_64 sintético mínimo
+        let mut elf = vec![0u8; 4096];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELF64
+        elf[5] = 1; // LE
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = 64;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes());
+
+        let mut bridge = AndroidFrameworkBridge::default();
+        bridge
+            .framework
+            .set_available_native_libs(std::collections::BTreeMap::from([(
+                "libdemo.so".to_string(),
+                elf,
+            )]));
+
+        bridge.on_invoke(
+            InvokeKind::Static,
+            "Ljava/lang/System;",
+            "loadLibrary",
+            &[DalvikValue::String("demo".into())],
+        );
+
+        assert_eq!(bridge.framework.loaded_libraries, vec!["demo"]);
+        assert_eq!(bridge.framework.loaded_elf_modules.len(), 1);
     }
 }

@@ -50,10 +50,12 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
             );
         }
 
-        if load_x64 && abi == AndroidAbi::X86_64 && insp.status == ElfStatus::Ok {
+        if load_x64 && (abi == AndroidAbi::X86_64 || (analyze_arm64 && abi == AndroidAbi::Arm64V8a))
+            && insp.status == ElfStatus::Ok
+        {
             let loaded = load_elf_x86_64_bytes(&bytes);
             println!(
-                "      [LOAD x86_64] id={} | status={} | base=0x{:x} | size=0x{:x} | relocs={} | bionic={} | stubs={} | fs_patch={} | JNI_OnLoad=0x{:x}",
+                "      [LOAD {abi}] id={} | status={} | base=0x{:x} | size=0x{:x} | relocs={} | bionic={} | stubs={} | fs_patch={} | JNI_OnLoad=0x{:x}",
                 loaded.module_id,
                 loaded.status,
                 loaded.mapped_base,
@@ -65,7 +67,7 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
                 loaded.jni_onload_addr
             );
 
-            if loaded.status == ElfStatus::Ok && loaded.has_jni_onload {
+            if abi == AndroidAbi::X86_64 && loaded.status == ElfStatus::Ok && loaded.has_jni_onload {
                 let jni = call_jni_onload(loaded.module_id);
                 println!(
                     "      [JNI_OnLoad] ret=0x{:x} | classes={} | fields={} | methods={} | natives_registered={}",
@@ -77,7 +79,7 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
                 );
             }
 
-            if loaded.status == ElfStatus::Ok && name == "libgdx.so" {
+            if abi == AndroidAbi::X86_64 && loaded.status == ElfStatus::Ok && name == "libgdx.so" {
                 let buf_addr = smoke_test_libgdx_buffer(loaded.module_id, 256);
                 println!(
                     "      [JNI libgdx BufferUtils(256B)] native_addr=0x{buf_addr:x}"

@@ -65,6 +65,62 @@ enum class RelocX64 : uint32_t {
     Relative = 8,
 };
 
+enum class RelocAarch64 : uint32_t {
+    None = 0,
+    Abs64 = 257,
+    Copy = 1024,
+    GlobDat = 1025,
+    JumpSlot = 1026,
+    Relative = 1027,
+};
+
+enum class UnifiedRelocKind {
+    None,
+    Relative,
+    SymbolAbs64,
+    SymbolSlot,
+    Copy,
+    Unknown,
+};
+
+constexpr UnifiedRelocKind classify_reloc(ElfMachine arch, uint32_t rtype) noexcept {
+    if (arch == ElfMachine::X86_64) {
+        switch (static_cast<RelocX64>(rtype)) {
+        case RelocX64::None:
+            return UnifiedRelocKind::None;
+        case RelocX64::Relative:
+            return UnifiedRelocKind::Relative;
+        case RelocX64::Abs64:
+            return UnifiedRelocKind::SymbolAbs64;
+        case RelocX64::GlobDat:
+        case RelocX64::JumpSlot:
+            return UnifiedRelocKind::SymbolSlot;
+        case RelocX64::Copy:
+            return UnifiedRelocKind::Copy;
+        default:
+            return UnifiedRelocKind::Unknown;
+        }
+    }
+    if (arch == ElfMachine::Aarch64) {
+        switch (static_cast<RelocAarch64>(rtype)) {
+        case RelocAarch64::None:
+            return UnifiedRelocKind::None;
+        case RelocAarch64::Relative:
+            return UnifiedRelocKind::Relative;
+        case RelocAarch64::Abs64:
+            return UnifiedRelocKind::SymbolAbs64;
+        case RelocAarch64::GlobDat:
+        case RelocAarch64::JumpSlot:
+            return UnifiedRelocKind::SymbolSlot;
+        case RelocAarch64::Copy:
+            return UnifiedRelocKind::Copy;
+        default:
+            return UnifiedRelocKind::Unknown;
+        }
+    }
+    return UnifiedRelocKind::Unknown;
+}
+
 struct Elf64Ehdr {
     uint8_t e_ident[16];
     uint16_t e_type;

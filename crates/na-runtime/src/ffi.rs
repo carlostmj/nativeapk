@@ -1,6 +1,6 @@
 //! Ponte FFI tipada entre `na-runtime` (Rust) e `na_native` (C++20).
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
 
@@ -263,6 +263,7 @@ extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
     fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
+    fn na_native_find_export(module_id: u32, symbol_name: *const c_char) -> u64;
     fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
     fn na_native_smoke_test_libgdx(module_id: u32, size_bytes: i32) -> u64;
     fn na_native_probe_gpu() -> NaGpuProbeReportRaw;
@@ -385,6 +386,16 @@ pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
         fs_canary_patches: raw.fs_canary_patches,
         has_jni_onload: raw.has_jni_onload != 0,
         jni_onload_addr: raw.jni_onload_addr,
+    }
+}
+
+pub fn find_elf_export(module_id: u32, symbol_name: &str) -> Option<u64> {
+    let c_name = CString::new(symbol_name).ok()?;
+    let addr = unsafe { na_native_find_export(module_id, c_name.as_ptr()) };
+    if addr == 0 {
+        None
+    } else {
+        Some(addr)
     }
 }
 
