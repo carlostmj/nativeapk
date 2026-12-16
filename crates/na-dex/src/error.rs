@@ -10,6 +10,7 @@ pub enum DexError {
     ClassNotFound(String),
     MethodNotFound(String),
     ExecutionError(String),
+    ThrownObject { class_name: String, display: String },
 }
 
 impl fmt::Display for DexError {
@@ -23,6 +24,9 @@ impl fmt::Display for DexError {
             Self::ClassNotFound(c) => write!(f, "classe DEX não encontrada: {c}"),
             Self::MethodNotFound(m) => write!(f, "método DEX não encontrado: {m}"),
             Self::ExecutionError(msg) => write!(f, "erro na VM Dalvik: {msg}"),
+            Self::ThrownObject { class_name, display } => {
+                write!(f, "exceção Dalvik não capturada ({class_name}): {display}")
+            }
         }
     }
 }

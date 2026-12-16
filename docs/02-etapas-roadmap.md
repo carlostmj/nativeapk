@@ -39,10 +39,10 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 ## Etapa 3 — Loader ELF (`.so`) + Bionic Mínima + OpenGL ES
 **Foco:** rodar jogos/demos C++ (NDK) compilados para `x86_64`.
 
-- [ ] **Loader ELF64 (`native/`):** mapear segmentos `PT_LOAD`, resolver relocações (`RELA`) e tabelas de símbolos (`.dynsym` / `.dynstr`) de arquivos `lib/x86_64/*.so`.
-- [ ] **Ponte de ABI (`SysV` ↔ `Win64`):** trampolins no Windows para chamadas entre código ELF (SysV AMD64) e funções do host (Win64).
-- [ ] **Mini Bionic (`libc.so`, `libm.so`, `liblog.so`, `libz.so`, `libdl.so`):**
-  - Redirecionar alocação de memória, strings, arquivos, `pthread` e `__android_log_print`.
+- [x] **Loader ELF64 (`native/`):** mapear segmentos `PT_LOAD`, resolver relocações (`RELA`) e tabelas de símbolos (`.dynsym` / `.dynstr`) de arquivos `lib/x86_64/*.so`.
+- [x] **Ponte de ABI (`SysV` ↔ `Win64`):** trampolins iniciais via `__attribute__((sysv_abi))` para chamadas entre código ELF (SysV AMD64) e funções do host (Win64).
+- [x] **Mini Bionic (`bionic_bridge.cpp` — base inicial):**
+  - Redirecionar alocação de memória, strings, `pthread_mutex`/`pthread_once`, `math`, `dlopen/dlsym` stubs e `__android_log_print`.
 - [ ] **Ponte JNI (`JNIEnv`, `JavaVM`):** ligar chamadas C/C++ ↔ runtime DEX em Rust.
 - [ ] **Gráficos (`libEGL.so`, `libGLESv2.so`, `libGLESv3.so`):** integrar **ANGLE** para traduzir OpenGL ES direto para Direct3D 11/12 (Windows) e Vulkan/GL (Linux), ligado ao `ANativeWindow`.
 

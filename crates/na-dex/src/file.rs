@@ -34,11 +34,26 @@ pub struct DexClassDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexTryHandler {
+    pub type_idx: Option<u32>,
+    pub addr: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexTryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    pub handlers: Vec<DexTryHandler>,
+    pub catch_all_addr: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexCodeItem {
     pub registers_size: u16,
     pub ins_size: u16,
     pub outs_size: u16,
     pub insns: Vec<u16>,
+    pub tries: Vec<DexTryItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +246,7 @@ fn parse_code_item(raw: &[u8], off: usize) -> Result<DexCodeItem, DexError> {
     let registers_size = get_u16(s, 0);
     let ins_size = get_u16(s, 2);
     let outs_size = get_u16(s, 4);
+    let tries_size = get_u16(s, 6) as usize;
     let insns_size = get_u32(s, 12) as usize;
     let byte_len = insns_size * 2;
     let insns_bytes = s
@@ -240,12 +256,104 @@ fn parse_code_item(raw: &[u8], off: usize) -> Result<DexCodeItem, DexError> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
+
+    let tries = if tries_size == 0 {
+        Vec::new()
+    } else {
+        parse_tries(s, 16 + byte_len, insns_size, tries_size)
+    };
+
     Ok(DexCodeItem {
         registers_size,
         ins_size,
         outs_size,
         insns,
+        tries,
     })
+}
+
+fn parse_tries(
+    code_slice: &[u8],
+    after_insns: usize,
+    insns_size: usize,
+    tries_size: usize,
+) -> Vec<DexTryItem> {
+    let mut tries_off = after_insns;
+    if (insns_size % 2) != 0 {
+        tries_off += 2; // padding para alinhar try_item em 4 bytes
+    }
+    let handlers_base = tries_off + tries_size * 8;
+    if handlers_base > code_slice.len() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(tries_size);
+    for i in 0..tries_size {
+        let toff = tries_off + i * 8;
+        let start_addr = get_u32(code_slice, toff);
+        let insn_count = get_u16(code_slice, toff + 4);
+        let handler_off = get_u16(code_slice, toff + 6) as usize;
+        let (handlers, catch_all_addr) =
+            parse_catch_handler(code_slice, handlers_base + handler_off);
+        out.push(DexTryItem {
+            start_addr,
+            insn_count,
+            handlers,
+            catch_all_addr,
+        });
+    }
+    out
+}
+
+fn parse_catch_handler(code_slice: &[u8], off: usize) -> (Vec<DexTryHandler>, Option<u32>) {
+    let Some(mut cur) = code_slice.get(off..) else {
+        return (Vec::new(), None);
+    };
+    let Ok((size_signed, n)) = read_sleb128(cur) else {
+        return (Vec::new(), None);
+    };
+    cur = &cur[n..];
+
+    let count = size_signed.unsigned_abs() as usize;
+    let mut handlers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Ok((type_idx, n1)) = read_uleb128(cur) else {
+            break;
+        };
+        cur = &cur[n1..];
+        let Ok((addr, n2)) = read_uleb128(cur) else {
+            break;
+        };
+        cur = &cur[n2..];
+        handlers.push(DexTryHandler {
+            type_idx: Some(type_idx),
+            addr,
+        });
+    }
+
+    let catch_all_addr = if size_signed <= 0 {
+        read_uleb128(cur).ok().map(|(a, _)| a)
+    } else {
+        None
+    };
+
+    (handlers, catch_all_addr)
+}
+
+fn read_sleb128(bytes: &[u8]) -> Result<(i32, usize), DexError> {
+    let mut result: i32 = 0;
+    let mut shift = 0u32;
+    for (idx, &b) in bytes.iter().take(5).enumerate() {
+        result |= ((b & 0x7F) as i32) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if shift < 32 && (b & 0x40) != 0 {
+                result |= !0i32 << shift;
+            }
+            return Ok((result, idx + 1));
+        }
+    }
+    Err(DexError::InvalidUleb128)
 }
 
 fn parse_strings(raw: &[u8], hdr: &DexHeaderSummary) -> Result<Vec<String>, DexError> {

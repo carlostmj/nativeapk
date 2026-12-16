@@ -28,6 +28,20 @@ pub enum IntBinOp {
     Rem,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    NegInt,
+    NotInt,
+    NegLong,
+    NotLong,
+    NegFloat,
+    IntToLong,
+    IntToFloat,
+    LongToInt,
+    FloatToInt,
+    IntNarrow,
+}
+
 /// Opcode tipado do conjunto de instruções Dalvik.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DalvikOpcode {
@@ -77,6 +91,7 @@ pub enum DalvikOpcode {
     Sput(u8),
     Invoke(InvokeKind),
     InvokeRange(InvokeKind),
+    Unary(UnaryOp),
     IntBin(IntBinOp),
     IntBin2Addr(IntBinOp),
     IntLit16(IntBinOp),
@@ -151,6 +166,16 @@ impl DalvikOpcode {
             0x76 => Self::InvokeRange(InvokeKind::Direct),
             0x77 => Self::InvokeRange(InvokeKind::Static),
             0x78 => Self::InvokeRange(InvokeKind::Interface),
+            0x7b => Self::Unary(UnaryOp::NegInt),
+            0x7c => Self::Unary(UnaryOp::NotInt),
+            0x7d => Self::Unary(UnaryOp::NegLong),
+            0x7e => Self::Unary(UnaryOp::NotLong),
+            0x7f => Self::Unary(UnaryOp::NegFloat),
+            0x81 => Self::Unary(UnaryOp::IntToLong),
+            0x82 | 0x83 => Self::Unary(UnaryOp::IntToFloat),
+            0x84 => Self::Unary(UnaryOp::LongToInt),
+            0x8a | 0x8d => Self::Unary(UnaryOp::FloatToInt),
+            0x8f | 0x8e | 0x80 | 0x85..=0x89 | 0x8b | 0x8c => Self::Unary(UnaryOp::IntNarrow),
             0x90 => Self::IntBin(IntBinOp::Add),
             0x91 => Self::IntBin(IntBinOp::Sub),
             0x92 => Self::IntBin(IntBinOp::Mul),
@@ -178,6 +203,7 @@ pub enum DalvikInstruction {
     Nop,
     Move { dst: u16, src: u16 },
     MoveResult { dst: u16 },
+    MoveException { dst: u16 },
     ReturnVoid,
     Return { reg: u16 },
     ConstInt { dst: u16, value: i32 },
@@ -200,6 +226,7 @@ pub enum DalvikInstruction {
     Sget { dst: u16, field_idx: u16 },
     Sput { src: u16, field_idx: u16 },
     Invoke { kind: InvokeKind, method_idx: u16, args: Vec<u16> },
+    Unary { op: UnaryOp, dst: u16, src: u16 },
     IntBin { op: IntBinOp, dst: u16, lhs: u16, rhs: u16 },
     IntBinLit { op: IntBinOp, dst: u16, lhs: u16, imm: i32 },
 }
@@ -226,8 +253,8 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
         }
         DalvikOpcode::MoveResult
         | DalvikOpcode::MoveResultWide
-        | DalvikOpcode::MoveResultObject
-        | DalvikOpcode::MoveException => Ok((DalvikInstruction::MoveResult { dst: hi_byte }, 1)),
+        | DalvikOpcode::MoveResultObject => Ok((DalvikInstruction::MoveResult { dst: hi_byte }, 1)),
+        DalvikOpcode::MoveException => Ok((DalvikInstruction::MoveException { dst: hi_byte }, 1)),
         DalvikOpcode::ReturnVoid => Ok((DalvikInstruction::ReturnVoid, 1)),
         DalvikOpcode::Return | DalvikOpcode::ReturnWide | DalvikOpcode::ReturnObject => {
             Ok((DalvikInstruction::Return { reg: hi_byte }, 1))
@@ -526,6 +553,14 @@ pub fn decode_instruction(insns: &[u16], pc: usize) -> Result<(DalvikInstruction
                 3,
             ))
         }
+        DalvikOpcode::Unary(op) => Ok((
+            DalvikInstruction::Unary {
+                op,
+                dst: hi_byte & 0x0F,
+                src: (hi_byte >> 4) & 0x0F,
+            },
+            1,
+        )),
         DalvikOpcode::IntBin(op) => {
             let u1 = *insns.get(pc + 1).ok_or(DexError::OutOfBounds("23x"))?;
             Ok((

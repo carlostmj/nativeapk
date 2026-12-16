@@ -86,6 +86,80 @@ impl fmt::Display for SubsystemState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ElfStatus {
+    Ok = 0,
+    InvalidMagic = 1,
+    UnsupportedClass = 2,
+    UnsupportedArch = 3,
+    InvalidBounds = 4,
+    MemoryError = 5,
+    RelocError = 6,
+}
+
+impl ElfStatus {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Ok,
+            1 => Self::InvalidMagic,
+            2 => Self::UnsupportedClass,
+            3 => Self::UnsupportedArch,
+            4 => Self::InvalidBounds,
+            5 => Self::MemoryError,
+            _ => Self::RelocError,
+        }
+    }
+}
+
+impl fmt::Display for ElfStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok => f.write_str("ok"),
+            Self::InvalidMagic => f.write_str("invalid_magic"),
+            Self::UnsupportedClass => f.write_str("unsupported_class"),
+            Self::UnsupportedArch => f.write_str("unsupported_arch"),
+            Self::InvalidBounds => f.write_str("invalid_bounds"),
+            Self::MemoryError => f.write_str("memory_error"),
+            Self::RelocError => f.write_str("reloc_error"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ElfArch {
+    Unknown = 0,
+    X86_64 = 1,
+    Aarch64 = 2,
+    X86 = 3,
+    Arm = 4,
+}
+
+impl ElfArch {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::X86_64,
+            2 => Self::Aarch64,
+            3 => Self::X86,
+            4 => Self::Arm,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for ElfArch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("unknown"),
+            Self::X86_64 => f.write_str("x86_64"),
+            Self::Aarch64 => f.write_str("aarch64"),
+            Self::X86 => f.write_str("x86"),
+            Self::Arm => f.write_str("arm"),
+        }
+    }
+}
+
 #[repr(C)]
 struct NaNativeInfoRaw {
     abi_version: u32,
@@ -96,8 +170,35 @@ struct NaNativeInfoRaw {
     arm64_translator_state: u32,
 }
 
+#[repr(C)]
+struct NaElfInspectReportRaw {
+    status: u32,
+    arch: u32,
+    elf_type: u16,
+    load_segment_count: u32,
+    virtual_span: u64,
+    dynamic_symbol_count: u32,
+    needed_lib_count: u32,
+    jni_export_count: u32,
+    has_jni_onload: u8,
+}
+
+#[repr(C)]
+struct NaElfLoadReportRaw {
+    status: u32,
+    mapped_base: u64,
+    mapped_size: u64,
+    relocations_applied: u32,
+    bionic_symbols_resolved: u32,
+    stubbed_symbols: u32,
+    has_jni_onload: u8,
+    jni_onload_addr: u64,
+}
+
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
+    fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
+    fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
 }
 
 /// Metadados estruturados retornados pelo núcleo C++20 via C ABI.
@@ -109,6 +210,31 @@ pub struct NativeCoreInfo {
     pub elf_loader_state: SubsystemState,
     pub graphics_bridge_state: SubsystemState,
     pub arm64_translator_state: SubsystemState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfInspectReport {
+    pub status: ElfStatus,
+    pub arch: ElfArch,
+    pub elf_type: u16,
+    pub load_segment_count: u32,
+    pub virtual_span: u64,
+    pub dynamic_symbol_count: u32,
+    pub needed_lib_count: u32,
+    pub jni_export_count: u32,
+    pub has_jni_onload: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfLoadReport {
+    pub status: ElfStatus,
+    pub mapped_base: u64,
+    pub mapped_size: u64,
+    pub relocations_applied: u32,
+    pub bionic_symbols_resolved: u32,
+    pub stubbed_symbols: u32,
+    pub has_jni_onload: bool,
+    pub jni_onload_addr: u64,
 }
 
 /// Consulta o núcleo C++20 (`native/`) via FFI.
@@ -123,5 +249,34 @@ pub fn query_native_core() -> NativeCoreInfo {
             graphics_bridge_state: SubsystemState::from_raw(raw.graphics_bridge_state),
             arm64_translator_state: SubsystemState::from_raw(raw.arm64_translator_state),
         }
+    }
+}
+
+pub fn inspect_elf_bytes(bytes: &[u8]) -> ElfInspectReport {
+    let raw = unsafe { na_native_inspect_elf(bytes.as_ptr(), bytes.len()) };
+    ElfInspectReport {
+        status: ElfStatus::from_raw(raw.status),
+        arch: ElfArch::from_raw(raw.arch),
+        elf_type: raw.elf_type,
+        load_segment_count: raw.load_segment_count,
+        virtual_span: raw.virtual_span,
+        dynamic_symbol_count: raw.dynamic_symbol_count,
+        needed_lib_count: raw.needed_lib_count,
+        jni_export_count: raw.jni_export_count,
+        has_jni_onload: raw.has_jni_onload != 0,
+    }
+}
+
+pub fn load_elf_x86_64_bytes(bytes: &[u8]) -> ElfLoadReport {
+    let raw = unsafe { na_native_load_elf(bytes.as_ptr(), bytes.len()) };
+    ElfLoadReport {
+        status: ElfStatus::from_raw(raw.status),
+        mapped_base: raw.mapped_base,
+        mapped_size: raw.mapped_size,
+        relocations_applied: raw.relocations_applied,
+        bionic_symbols_resolved: raw.bionic_symbols_resolved,
+        stubbed_symbols: raw.stubbed_symbols,
+        has_jni_onload: raw.has_jni_onload != 0,
+        jni_onload_addr: raw.jni_onload_addr,
     }
 }

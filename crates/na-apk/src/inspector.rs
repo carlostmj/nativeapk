@@ -174,6 +174,31 @@ fn read_apk_dex_blobs_reader<R: Read + Seek>(reader: R) -> Result<Vec<(String, V
     Ok(out)
 }
 
+/// Extrai bibliotecas nativas (`.so`) de um `.apk`, opcionalmente filtradas por `AndroidAbi`.
+pub fn read_apk_native_libs(
+    path: impl AsRef<Path>,
+    filter_abi: Option<&AndroidAbi>,
+) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut out = Vec::new();
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        if let ApkEntryKind::NativeLib { abi, lib_name } =
+            ApkEntryKind::classify(entry.name(), entry.is_dir())
+        {
+            if filter_abi.map(|f| f == &abi).unwrap_or(true) {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                out.push((abi, lib_name, buf));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(out)
+}
+
 fn is_top_level_dex(name: &str) -> bool {
     !name.contains('/') && name.starts_with("classes") && name.ends_with(".dex")
 }

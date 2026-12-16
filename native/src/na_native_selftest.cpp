@@ -1,7 +1,10 @@
+#include "na_elf_types.hpp"
 #include "na_native.h"
 
 #include <cassert>
+#include <cstring>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -29,6 +32,36 @@ const char* arch_name(NaHostArch arch) noexcept {
     }
 }
 
+std::vector<uint8_t> build_synthetic_elf64_x64() {
+    using namespace na::elf;
+    std::vector<uint8_t> img(4096, 0);
+    auto* eh = reinterpret_cast<Elf64Ehdr*>(img.data());
+    eh->e_ident[0] = 0x7F;
+    eh->e_ident[1] = 'E';
+    eh->e_ident[2] = 'L';
+    eh->e_ident[3] = 'F';
+    eh->e_ident[4] = static_cast<uint8_t>(ElfClass::Elf64);
+    eh->e_ident[5] = static_cast<uint8_t>(ElfDataEncoding::LittleEndian);
+    eh->e_ident[6] = 1;
+    eh->e_type = static_cast<uint16_t>(ElfType::Dyn);
+    eh->e_machine = static_cast<uint16_t>(ElfMachine::X86_64);
+    eh->e_version = 1;
+    eh->e_phoff = sizeof(Elf64Ehdr);
+    eh->e_ehsize = sizeof(Elf64Ehdr);
+    eh->e_phentsize = sizeof(Elf64Phdr);
+    eh->e_phnum = 1;
+
+    auto* ph = reinterpret_cast<Elf64Phdr*>(img.data() + sizeof(Elf64Ehdr));
+    ph->p_type = static_cast<uint32_t>(SegmentType::Load);
+    ph->p_flags = kPfR | kPfX;
+    ph->p_offset = 0;
+    ph->p_vaddr = 0;
+    ph->p_filesz = img.size();
+    ph->p_memsz = img.size();
+    ph->p_align = 4096;
+    return img;
+}
+
 } // namespace
 
 int main() {
@@ -36,9 +69,22 @@ int main() {
     assert(info.abi_version == 2);
     assert(info.host_os != NA_HOST_OS_UNKNOWN);
     assert(info.host_arch != NA_HOST_ARCH_UNKNOWN);
+    assert(info.elf_loader_state == NA_SUBSYSTEM_EXPERIMENTAL);
+
+    const auto elf = build_synthetic_elf64_x64();
+    const NaElfInspectReport insp = na_native_inspect_elf(elf.data(), elf.size());
+    assert(insp.status == NA_ELF_OK);
+    assert(insp.arch == NA_ELF_ARCH_X86_64);
+    assert(insp.load_segment_count == 1);
+
+    const NaElfLoadReport loaded = na_native_load_elf(elf.data(), elf.size());
+    assert(loaded.status == NA_ELF_OK);
+    assert(loaded.mapped_base != 0);
+    assert(loaded.mapped_size >= 4096);
 
     std::cout << "[na_native_selftest] ABI v" << info.abi_version
               << " | OS=" << os_name(info.host_os)
-              << " | ARCH=" << arch_name(info.host_arch) << '\n';
+              << " | ARCH=" << arch_name(info.host_arch)
+              << " | ELF mapped @ 0x" << std::hex << loaded.mapped_base << std::dec << '\n';
     return 0;
 }

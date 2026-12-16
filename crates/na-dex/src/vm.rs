@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::error::DexError;
 use crate::file::{DexEncodedMethod, DexFile};
-use crate::opcode::{decode_instruction, BranchCond, DalvikInstruction, IntBinOp, InvokeKind};
+use crate::opcode::{decode_instruction, BranchCond, DalvikInstruction, IntBinOp, InvokeKind, UnaryOp};
 
 /// Valor em tempo de execução dentro da mini VM Dalvik.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +128,7 @@ impl DalvikVm {
 
         let mut pc: usize = 0;
         let mut last_result = DalvikValue::Void;
+        let mut pending_exception = DalvikValue::Null;
 
         while pc < code.insns.len() {
             if trace.instructions_executed >= self.max_steps {
@@ -140,145 +141,182 @@ impl DalvikVm {
             let (instr, width) = decode_instruction(&code.insns, pc)?;
             let mut next_pc = pc + width;
 
-            match instr {
-                DalvikInstruction::Nop => {}
-                DalvikInstruction::Move { dst, src } => {
-                    regs[dst as usize] = regs.get(src as usize).cloned().unwrap_or(DalvikValue::Null);
-                }
-                DalvikInstruction::MoveResult { dst } => {
-                    regs[dst as usize] = last_result.clone();
-                }
-                DalvikInstruction::ReturnVoid => return Ok(DalvikValue::Void),
-                DalvikInstruction::Return { reg } => {
-                    return Ok(regs.get(reg as usize).cloned().unwrap_or(DalvikValue::Null));
-                }
-                DalvikInstruction::ConstInt { dst, value } => {
-                    regs[dst as usize] = DalvikValue::Int(value);
-                }
-                DalvikInstruction::ConstLong { dst, value } => {
-                    regs[dst as usize] = DalvikValue::Long(value);
-                }
-                DalvikInstruction::ConstString { dst, string_idx } => {
-                    let s = dex
-                        .strings
-                        .get(string_idx as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    regs[dst as usize] = DalvikValue::String(s);
-                }
-                DalvikInstruction::ConstClass { dst, type_idx } => {
-                    let t = dex
-                        .types
-                        .get(type_idx as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    regs[dst as usize] = DalvikValue::String(t);
-                }
-                DalvikInstruction::CheckCast { .. } => {}
-                DalvikInstruction::InstanceOf { dst, obj, .. } => {
-                    let is_obj = !matches!(regs[obj as usize], DalvikValue::Null | DalvikValue::Void);
-                    regs[dst as usize] = DalvikValue::Int(i32::from(is_obj));
-                }
-                DalvikInstruction::ArrayLength { dst, .. } => {
-                    regs[dst as usize] = DalvikValue::Int(0);
-                }
-                DalvikInstruction::NewInstance { dst, type_idx }
-                | DalvikInstruction::NewArray { dst, type_idx, .. } => {
-                    let cls = dex
-                        .types
-                        .get(type_idx as usize)
-                        .cloned()
-                        .unwrap_or_else(|| "Ljava/lang/Object;".into());
-                    regs[dst as usize] = self.alloc_object(cls);
-                }
-                DalvikInstruction::Throw { reg } => {
-                    return Err(DexError::ExecutionError(format!(
-                        "exceção lançada em Dalvik: {}",
-                        regs.get(reg as usize).map(DalvikValue::as_display).unwrap_or_default()
-                    )));
-                }
-                DalvikInstruction::Aget { dst, .. } => {
-                    regs[dst as usize] = DalvikValue::Null;
-                }
-                DalvikInstruction::Aput { .. } => {}
-                DalvikInstruction::Goto { offset } => {
-                    next_pc = apply_branch(pc, offset)?;
-                }
-                DalvikInstruction::IfTest { cond, a, b, offset } => {
-                    let va = regs[a as usize].as_int();
-                    let vb = regs[b as usize].as_int();
-                    if eval_cond(cond, va, vb) {
+            let step_res: Result<Option<DalvikValue>, DexError> = (|| {
+                match instr {
+                    DalvikInstruction::Nop => {}
+                    DalvikInstruction::Move { dst, src } => {
+                        regs[dst as usize] =
+                            regs.get(src as usize).cloned().unwrap_or(DalvikValue::Null);
+                    }
+                    DalvikInstruction::MoveResult { dst } => {
+                        regs[dst as usize] = last_result.clone();
+                    }
+                    DalvikInstruction::MoveException { dst } => {
+                        regs[dst as usize] = pending_exception.clone();
+                    }
+                    DalvikInstruction::ReturnVoid => return Ok(Some(DalvikValue::Void)),
+                    DalvikInstruction::Return { reg } => {
+                        return Ok(Some(
+                            regs.get(reg as usize).cloned().unwrap_or(DalvikValue::Null),
+                        ));
+                    }
+                    DalvikInstruction::ConstInt { dst, value } => {
+                        regs[dst as usize] = DalvikValue::Int(value);
+                    }
+                    DalvikInstruction::ConstLong { dst, value } => {
+                        regs[dst as usize] = DalvikValue::Long(value);
+                    }
+                    DalvikInstruction::ConstString { dst, string_idx } => {
+                        let s = dex
+                            .strings
+                            .get(string_idx as usize)
+                            .cloned()
+                            .unwrap_or_default();
+                        regs[dst as usize] = DalvikValue::String(s);
+                    }
+                    DalvikInstruction::ConstClass { dst, type_idx } => {
+                        let t = dex
+                            .types
+                            .get(type_idx as usize)
+                            .cloned()
+                            .unwrap_or_default();
+                        regs[dst as usize] = DalvikValue::String(t);
+                    }
+                    DalvikInstruction::CheckCast { .. } => {}
+                    DalvikInstruction::InstanceOf { dst, obj, .. } => {
+                        let is_obj =
+                            !matches!(regs[obj as usize], DalvikValue::Null | DalvikValue::Void);
+                        regs[dst as usize] = DalvikValue::Int(i32::from(is_obj));
+                    }
+                    DalvikInstruction::ArrayLength { dst, .. } => {
+                        regs[dst as usize] = DalvikValue::Int(0);
+                    }
+                    DalvikInstruction::NewInstance { dst, type_idx }
+                    | DalvikInstruction::NewArray { dst, type_idx, .. } => {
+                        let cls = dex
+                            .types
+                            .get(type_idx as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "Ljava/lang/Object;".into());
+                        regs[dst as usize] = self.alloc_object(cls);
+                    }
+                    DalvikInstruction::Throw { reg } => {
+                        let exc = regs.get(reg as usize).cloned().unwrap_or(DalvikValue::Null);
+                        let class_name = match &exc {
+                            DalvikValue::Object { class_name, .. } => class_name.clone(),
+                            _ => "Ljava/lang/Throwable;".into(),
+                        };
+                        return Err(DexError::ThrownObject {
+                            class_name,
+                            display: exc.as_display(),
+                        });
+                    }
+                    DalvikInstruction::Aget { dst, .. } => {
+                        regs[dst as usize] = DalvikValue::Null;
+                    }
+                    DalvikInstruction::Aput { .. } => {}
+                    DalvikInstruction::Goto { offset } => {
                         next_pc = apply_branch(pc, offset)?;
                     }
-                }
-                DalvikInstruction::IfTestZero { cond, reg, offset } => {
-                    let v = regs[reg as usize].as_int();
-                    if eval_cond(cond, v, 0) {
-                        next_pc = apply_branch(pc, offset)?;
+                    DalvikInstruction::IfTest { cond, a, b, offset } => {
+                        let va = regs[a as usize].as_int();
+                        let vb = regs[b as usize].as_int();
+                        if eval_cond(cond, va, vb) {
+                            next_pc = apply_branch(pc, offset)?;
+                        }
                     }
-                }
-                DalvikInstruction::Iget { dst, obj, field_idx } => {
-                    let key = field_key(dex, field_idx);
-                    if let DalvikValue::Object { id, .. } = &regs[obj as usize] {
+                    DalvikInstruction::IfTestZero { cond, reg, offset } => {
+                        let v = regs[reg as usize].as_int();
+                        if eval_cond(cond, v, 0) {
+                            next_pc = apply_branch(pc, offset)?;
+                        }
+                    }
+                    DalvikInstruction::Iget { dst, obj, field_idx } => {
+                        let key = field_key(dex, field_idx);
+                        if let DalvikValue::Object { id, .. } = &regs[obj as usize] {
+                            let val = self
+                                .instance_fields
+                                .get(&(*id, key))
+                                .cloned()
+                                .unwrap_or(DalvikValue::Int(0));
+                            regs[dst as usize] = val;
+                        }
+                    }
+                    DalvikInstruction::Iput { src, obj, field_idx } => {
+                        let key = field_key(dex, field_idx);
+                        if let DalvikValue::Object { id, .. } = &regs[obj as usize] {
+                            self.instance_fields
+                                .insert((*id, key), regs[src as usize].clone());
+                        }
+                    }
+                    DalvikInstruction::Sget { dst, field_idx } => {
+                        let key = field_key(dex, field_idx);
                         let val = self
-                            .instance_fields
-                            .get(&(*id, key))
+                            .static_fields
+                            .get(&key)
                             .cloned()
                             .unwrap_or(DalvikValue::Int(0));
                         regs[dst as usize] = val;
                     }
-                }
-                DalvikInstruction::Iput { src, obj, field_idx } => {
-                    let key = field_key(dex, field_idx);
-                    if let DalvikValue::Object { id, .. } = &regs[obj as usize] {
-                        self.instance_fields
-                            .insert((*id, key), regs[src as usize].clone());
+                    DalvikInstruction::Sput { src, field_idx } => {
+                        let key = field_key(dex, field_idx);
+                        self.static_fields.insert(key, regs[src as usize].clone());
                     }
-                }
-                DalvikInstruction::Sget { dst, field_idx } => {
-                    let key = field_key(dex, field_idx);
-                    let val = self
-                        .static_fields
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or(DalvikValue::Int(0));
-                    regs[dst as usize] = val;
-                }
-                DalvikInstruction::Sput { src, field_idx } => {
-                    let key = field_key(dex, field_idx);
-                    self.static_fields.insert(key, regs[src as usize].clone());
-                }
-                DalvikInstruction::IntBin { op, dst, lhs, rhs } => {
-                    let a = regs[lhs as usize].as_int();
-                    let b = regs[rhs as usize].as_int();
-                    regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, b)?);
-                }
-                DalvikInstruction::IntBinLit { op, dst, lhs, imm } => {
-                    let a = regs[lhs as usize].as_int();
-                    regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, imm)?);
-                }
-                DalvikInstruction::Invoke {
-                    kind,
-                    method_idx,
-                    args: reg_indices,
-                } => {
-                    let call_args: Vec<DalvikValue> = reg_indices
-                        .iter()
-                        .map(|&r| regs.get(r as usize).cloned().unwrap_or(DalvikValue::Null))
-                        .collect();
-                    last_result = self.dispatch_invoke(
-                        dex,
+                    DalvikInstruction::Unary { op, dst, src } => {
+                        let v = regs.get(src as usize).cloned().unwrap_or(DalvikValue::Int(0));
+                        regs[dst as usize] = eval_unary(op, v);
+                    }
+                    DalvikInstruction::IntBin { op, dst, lhs, rhs } => {
+                        let a = regs[lhs as usize].as_int();
+                        let b = regs[rhs as usize].as_int();
+                        regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, b)?);
+                    }
+                    DalvikInstruction::IntBinLit { op, dst, lhs, imm } => {
+                        let a = regs[lhs as usize].as_int();
+                        regs[dst as usize] = DalvikValue::Int(eval_int_bin(op, a, imm)?);
+                    }
+                    DalvikInstruction::Invoke {
                         kind,
                         method_idx,
-                        &call_args,
-                        bridge,
-                        trace,
-                        depth,
-                    )?;
+                        args: reg_indices,
+                    } => {
+                        let call_args: Vec<DalvikValue> = reg_indices
+                            .iter()
+                            .map(|&r| regs.get(r as usize).cloned().unwrap_or(DalvikValue::Null))
+                            .collect();
+                        last_result = self.dispatch_invoke(
+                            dex,
+                            kind,
+                            method_idx,
+                            &call_args,
+                            bridge,
+                            trace,
+                            depth,
+                        )?;
+                    }
                 }
-            }
+                Ok(None)
+            })();
 
-            pc = next_pc;
+            match step_res {
+                Ok(Some(ret)) => return Ok(ret),
+                Ok(None) => pc = next_pc,
+                Err(DexError::ThrownObject {
+                    class_name,
+                    display,
+                }) => {
+                    if let Some(catch_pc) = find_catch_handler(dex, &code.tries, pc as u32, &class_name) {
+                        pending_exception = self.alloc_object(class_name);
+                        pc = catch_pc;
+                    } else {
+                        return Err(DexError::ThrownObject {
+                            class_name,
+                            display,
+                        });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(DalvikValue::Void)
@@ -329,6 +367,39 @@ impl DalvikVm {
     }
 }
 
+fn find_catch_handler(
+    dex: &DexFile,
+    tries: &[crate::file::DexTryItem],
+    pc: u32,
+    exc_class: &str,
+) -> Option<usize> {
+    for t in tries {
+        let end = t.start_addr + t.insn_count as u32;
+        if pc >= t.start_addr && pc < end {
+            for h in &t.handlers {
+                if let Some(tidx) = h.type_idx {
+                    if let Some(name) = dex.types.get(tidx as usize) {
+                        if name == exc_class
+                            || matches!(
+                                name.as_str(),
+                                "Ljava/lang/Throwable;"
+                                    | "Ljava/lang/Exception;"
+                                    | "Ljava/lang/RuntimeException;"
+                            )
+                        {
+                            return Some(h.addr as usize);
+                        }
+                    }
+                }
+            }
+            if let Some(addr) = t.catch_all_addr {
+                return Some(addr as usize);
+            }
+        }
+    }
+    None
+}
+
 fn field_key(dex: &DexFile, field_idx: u16) -> String {
     dex.fields
         .get(field_idx as usize)
@@ -349,6 +420,26 @@ fn eval_cond(cond: BranchCond, a: i32, b: i32) -> bool {
         BranchCond::Ge => a >= b,
         BranchCond::Gt => a > b,
         BranchCond::Le => a <= b,
+    }
+}
+
+fn eval_unary(op: UnaryOp, v: DalvikValue) -> DalvikValue {
+    match op {
+        UnaryOp::NegInt => DalvikValue::Int(v.as_int().wrapping_neg()),
+        UnaryOp::NotInt => DalvikValue::Int(!v.as_int()),
+        UnaryOp::NegLong => DalvikValue::Long((v.as_int() as i64).wrapping_neg()),
+        UnaryOp::NotLong => DalvikValue::Long(!(v.as_int() as i64)),
+        UnaryOp::NegFloat => match v {
+            DalvikValue::Float(f) => DalvikValue::Float(-f),
+            other => DalvikValue::Float(-(other.as_int() as f32)),
+        },
+        UnaryOp::IntToLong => DalvikValue::Long(v.as_int() as i64),
+        UnaryOp::IntToFloat => DalvikValue::Float(v.as_int() as f32),
+        UnaryOp::LongToInt | UnaryOp::IntNarrow => DalvikValue::Int(v.as_int()),
+        UnaryOp::FloatToInt => match v {
+            DalvikValue::Float(f) => DalvikValue::Int(f as i32),
+            other => DalvikValue::Int(other.as_int()),
+        },
     }
 }
 

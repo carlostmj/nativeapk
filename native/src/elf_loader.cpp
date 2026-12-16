@@ -1,0 +1,419 @@
+#include "na_bionic.hpp"
+#include "na_elf_types.hpp"
+#include "na_native.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace na::elf;
+
+constexpr uint64_t kPageSize = 4096;
+
+uint64_t align_down(uint64_t v) noexcept { return v & ~(kPageSize - 1); }
+uint64_t align_up(uint64_t v) noexcept { return (v + kPageSize - 1) & ~(kPageSize - 1); }
+
+NaElfArch map_machine(uint16_t machine) noexcept {
+    switch (static_cast<ElfMachine>(machine)) {
+    case ElfMachine::X86_64:
+        return NA_ELF_ARCH_X86_64;
+    case ElfMachine::Aarch64:
+        return NA_ELF_ARCH_AARCH64;
+    case ElfMachine::X86:
+        return NA_ELF_ARCH_X86;
+    case ElfMachine::Arm:
+        return NA_ELF_ARCH_ARM;
+    default:
+        return NA_ELF_ARCH_UNKNOWN;
+    }
+}
+
+struct ParsedElf64 {
+    NaElfStatus status = NA_ELF_OK;
+    const Elf64Ehdr* ehdr = nullptr;
+    std::vector<const Elf64Phdr*> loads;
+    const Elf64Phdr* dynamic_phdr = nullptr;
+    uint64_t min_vaddr = std::numeric_limits<uint64_t>::max();
+    uint64_t max_vaddr = 0;
+};
+
+ParsedElf64 parse_elf64_headers(const uint8_t* data, size_t len) noexcept {
+    ParsedElf64 res;
+    if (!data || len < sizeof(Elf64Ehdr)) {
+        res.status = NA_ELF_INVALID_BOUNDS;
+        return res;
+    }
+    const auto* eh = reinterpret_cast<const Elf64Ehdr*>(data);
+    if (eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' ||
+        eh->e_ident[3] != 'F') {
+        res.status = NA_ELF_INVALID_MAGIC;
+        return res;
+    }
+    if (eh->e_ident[4] != static_cast<uint8_t>(ElfClass::Elf64) ||
+        eh->e_ident[5] != static_cast<uint8_t>(ElfDataEncoding::LittleEndian)) {
+        res.status = NA_ELF_UNSUPPORTED_CLASS;
+        return res;
+    }
+    if (eh->e_phoff + static_cast<uint64_t>(eh->e_phnum) * eh->e_phentsize > len ||
+        eh->e_phentsize < sizeof(Elf64Phdr)) {
+        res.status = NA_ELF_INVALID_BOUNDS;
+        return res;
+    }
+
+    res.ehdr = eh;
+    for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+        const auto* ph = reinterpret_cast<const Elf64Phdr*>(
+            data + eh->e_phoff + static_cast<size_t>(i) * eh->e_phentsize);
+        const auto ptype = static_cast<SegmentType>(ph->p_type);
+        if (ptype == SegmentType::Load) {
+            if (ph->p_offset + ph->p_filesz > len || ph->p_memsz < ph->p_filesz) {
+                res.status = NA_ELF_INVALID_BOUNDS;
+                return res;
+            }
+            const uint64_t seg_start = align_down(ph->p_vaddr);
+            const uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz);
+            res.min_vaddr = std::min(res.min_vaddr, seg_start);
+            res.max_vaddr = std::max(res.max_vaddr, seg_end);
+            res.loads.push_back(ph);
+        } else if (ptype == SegmentType::Dynamic) {
+            res.dynamic_phdr = ph;
+        }
+    }
+
+    if (res.loads.empty() || res.max_vaddr <= res.min_vaddr) {
+        res.status = NA_ELF_INVALID_BOUNDS;
+    }
+    return res;
+}
+
+// Converte um endereço virtual (vaddr) de ELF para offset no arquivo usando os segmentos PT_LOAD.
+const uint8_t* vaddr_to_file_ptr(
+    const uint8_t* data, size_t len, const std::vector<const Elf64Phdr*>& loads, uint64_t vaddr,
+    size_t* out_avail = nullptr) noexcept {
+    for (const auto* ph : loads) {
+        if (vaddr >= ph->p_vaddr && vaddr < ph->p_vaddr + ph->p_filesz) {
+            const uint64_t off = ph->p_offset + (vaddr - ph->p_vaddr);
+            if (off < len) {
+                if (out_avail) {
+                    *out_avail = static_cast<size_t>(std::min<uint64_t>(
+                        len - off, ph->p_filesz - (vaddr - ph->p_vaddr)));
+                }
+                return data + off;
+            }
+        }
+    }
+    return nullptr;
+}
+
+struct DynamicMeta {
+    uint64_t strtab_vaddr = 0;
+    uint64_t strsz = 0;
+    uint64_t symtab_vaddr = 0;
+    uint64_t syment = sizeof(Elf64Sym);
+    uint64_t rela_vaddr = 0;
+    uint64_t relasz = 0;
+    uint64_t jmprel_vaddr = 0;
+    uint64_t pltrelsz = 0;
+    uint64_t hash_vaddr = 0;
+    uint64_t gnu_hash_vaddr = 0;
+    uint32_t needed_count = 0;
+};
+
+DynamicMeta parse_dynamic_raw(
+    const uint8_t* data, size_t len, const Elf64Phdr* dyn_phdr) noexcept {
+    DynamicMeta dm;
+    if (!dyn_phdr || dyn_phdr->p_offset + dyn_phdr->p_filesz > len) {
+        return dm;
+    }
+    const size_t count = static_cast<size_t>(dyn_phdr->p_filesz / sizeof(Elf64Dyn));
+    const auto* entries = reinterpret_cast<const Elf64Dyn*>(data + dyn_phdr->p_offset);
+    for (size_t i = 0; i < count; ++i) {
+        const auto tag = static_cast<DynTag>(entries[i].d_tag);
+        if (tag == DynTag::Null) {
+            break;
+        }
+        switch (tag) {
+        case DynTag::Needed:
+            ++dm.needed_count;
+            break;
+        case DynTag::StrTab:
+            dm.strtab_vaddr = entries[i].d_val;
+            break;
+        case DynTag::StrSz:
+            dm.strsz = entries[i].d_val;
+            break;
+        case DynTag::SymTab:
+            dm.symtab_vaddr = entries[i].d_val;
+            break;
+        case DynTag::SymEnt:
+            if (entries[i].d_val >= sizeof(Elf64Sym)) {
+                dm.syment = entries[i].d_val;
+            }
+            break;
+        case DynTag::Rela:
+            dm.rela_vaddr = entries[i].d_val;
+            break;
+        case DynTag::RelaSz:
+            dm.relasz = entries[i].d_val;
+            break;
+        case DynTag::JmpRel:
+            dm.jmprel_vaddr = entries[i].d_val;
+            break;
+        case DynTag::PltRelSz:
+            dm.pltrelsz = entries[i].d_val;
+            break;
+        case DynTag::Hash:
+            dm.hash_vaddr = entries[i].d_val;
+            break;
+        case DynTag::GnuHash:
+            dm.gnu_hash_vaddr = entries[i].d_val;
+            break;
+        default:
+            break;
+        }
+    }
+    return dm;
+}
+
+uint32_t estimate_sym_count(
+    const uint8_t* data, size_t len, const ParsedElf64& parsed, const DynamicMeta& dm) noexcept {
+    if (dm.hash_vaddr != 0) {
+        size_t avail = 0;
+        const uint8_t* p = vaddr_to_file_ptr(data, len, parsed.loads, dm.hash_vaddr, &avail);
+        if (p && avail >= 8) {
+            // DT_HASH: [nbucket (u32), nchain (u32)] -> nchain == sym count
+            return reinterpret_cast<const uint32_t*>(p)[1];
+        }
+    }
+    if (dm.symtab_vaddr != 0 && dm.strtab_vaddr > dm.symtab_vaddr) {
+        return static_cast<uint32_t>((dm.strtab_vaddr - dm.symtab_vaddr) / dm.syment);
+    }
+    return 0;
+}
+
+void* alloc_rw_memory(size_t size) noexcept {
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+void protect_segment(void* addr, size_t size, uint32_t p_flags) noexcept {
+    const bool r = (p_flags & kPfR) != 0;
+    const bool w = (p_flags & kPfW) != 0;
+    const bool x = (p_flags & kPfX) != 0;
+#if defined(_WIN32)
+    DWORD prot = PAGE_NOACCESS;
+    if (x && w) {
+        prot = PAGE_EXECUTE_READWRITE;
+    } else if (x) {
+        prot = PAGE_EXECUTE_READ;
+    } else if (w) {
+        prot = PAGE_READWRITE;
+    } else if (r) {
+        prot = PAGE_READONLY;
+    }
+    DWORD old_prot = 0;
+    VirtualProtect(addr, size, prot, &old_prot);
+#else
+    int prot = PROT_NONE;
+    if (r) prot |= PROT_READ;
+    if (w) prot |= PROT_WRITE;
+    if (x) prot |= PROT_EXEC;
+    mprotect(addr, size, prot);
+#endif
+}
+
+} // namespace
+
+extern "C" NaElfInspectReport na_native_inspect_elf(const uint8_t* data, size_t len) {
+    NaElfInspectReport rep{};
+    const ParsedElf64 parsed = parse_elf64_headers(data, len);
+    if (parsed.status != NA_ELF_OK) {
+        rep.status = parsed.status;
+        return rep;
+    }
+
+    rep.status = NA_ELF_OK;
+    rep.arch = map_machine(parsed.ehdr->e_machine);
+    rep.elf_type = parsed.ehdr->e_type;
+    rep.load_segment_count = static_cast<uint32_t>(parsed.loads.size());
+    rep.virtual_span = parsed.max_vaddr - parsed.min_vaddr;
+
+    const DynamicMeta dm = parse_dynamic_raw(data, len, parsed.dynamic_phdr);
+    rep.needed_lib_count = dm.needed_count;
+
+    const uint32_t sym_count = estimate_sym_count(data, len, parsed, dm);
+    rep.dynamic_symbol_count = sym_count;
+
+    size_t sym_avail = 0;
+    size_t str_avail = 0;
+    const uint8_t* sym_ptr = vaddr_to_file_ptr(data, len, parsed.loads, dm.symtab_vaddr, &sym_avail);
+    const char* str_ptr = reinterpret_cast<const char*>(
+        vaddr_to_file_ptr(data, len, parsed.loads, dm.strtab_vaddr, &str_avail));
+
+    if (sym_ptr && str_ptr) {
+        const size_t safe_syms = std::min<size_t>(sym_count, sym_avail / dm.syment);
+        const size_t str_limit = dm.strsz > 0 ? std::min<size_t>(dm.strsz, str_avail) : str_avail;
+        for (size_t i = 0; i < safe_syms; ++i) {
+            const auto* sym = reinterpret_cast<const Elf64Sym*>(sym_ptr + i * dm.syment);
+            if (sym->st_shndx == 0 || sym->st_name >= str_limit) {
+                continue;
+            }
+            const std::string_view name(str_ptr + sym->st_name);
+            if (name == "JNI_OnLoad") {
+                rep.has_jni_onload = 1;
+            } else if (name.rfind("Java_", 0) == 0) {
+                ++rep.jni_export_count;
+            }
+        }
+    }
+
+    return rep;
+}
+
+extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
+    NaElfLoadReport rep{};
+    const ParsedElf64 parsed = parse_elf64_headers(data, len);
+    if (parsed.status != NA_ELF_OK) {
+        rep.status = parsed.status;
+        return rep;
+    }
+    if (map_machine(parsed.ehdr->e_machine) != NA_ELF_ARCH_X86_64) {
+        rep.status = NA_ELF_UNSUPPORTED_ARCH;
+        return rep;
+    }
+
+    const uint64_t span = parsed.max_vaddr - parsed.min_vaddr;
+    void* base_ptr = alloc_rw_memory(static_cast<size_t>(span));
+    if (!base_ptr) {
+        rep.status = NA_ELF_MEMORY_ERROR;
+        return rep;
+    }
+    auto* base_bytes = static_cast<uint8_t*>(base_ptr);
+    const uint64_t base_addr = reinterpret_cast<uint64_t>(base_ptr);
+    const uint64_t load_bias = base_addr - parsed.min_vaddr;
+
+    for (const auto* ph : parsed.loads) {
+        const uint64_t dst_off = ph->p_vaddr - parsed.min_vaddr;
+        if (dst_off + ph->p_filesz > span) {
+            rep.status = NA_ELF_INVALID_BOUNDS;
+            return rep;
+        }
+        std::memcpy(base_bytes + dst_off, data + ph->p_offset, static_cast<size_t>(ph->p_filesz));
+    }
+
+    const DynamicMeta dm = parse_dynamic_raw(data, len, parsed.dynamic_phdr);
+    const uint32_t sym_count = estimate_sym_count(data, len, parsed, dm);
+    const auto* syms = dm.symtab_vaddr
+                           ? reinterpret_cast<const Elf64Sym*>(load_bias + dm.symtab_vaddr)
+                           : nullptr;
+    const char* strs = dm.strtab_vaddr
+                           ? reinterpret_cast<const char*>(load_bias + dm.strtab_vaddr)
+                           : nullptr;
+
+    auto apply_rela_table = [&](uint64_t rela_vaddr, uint64_t rela_bytes) -> bool {
+        if (rela_vaddr == 0 || rela_bytes == 0) {
+            return true;
+        }
+        const auto* relas = reinterpret_cast<const Elf64Rela*>(load_bias + rela_vaddr);
+        const size_t count = static_cast<size_t>(rela_bytes / sizeof(Elf64Rela));
+        for (size_t i = 0; i < count; ++i) {
+            const auto& r = relas[i];
+            if (r.r_offset < parsed.min_vaddr || r.r_offset + 8 > parsed.max_vaddr) {
+                return false;
+            }
+            auto* slot = reinterpret_cast<uint64_t*>(load_bias + r.r_offset);
+            const auto rtype = static_cast<RelocX64>(elf64_r_type(r.r_info));
+            const uint32_t rsym = elf64_r_sym(r.r_info);
+
+            switch (rtype) {
+            case RelocX64::None:
+                break;
+            case RelocX64::Relative:
+                *slot = load_bias + static_cast<uint64_t>(r.r_addend);
+                ++rep.relocations_applied;
+                break;
+            case RelocX64::GlobDat:
+            case RelocX64::JumpSlot:
+            case RelocX64::Abs64: {
+                uint64_t sym_addr = 0;
+                if (syms && strs && rsym < sym_count) {
+                    const auto& sym = syms[rsym];
+                    if (sym.st_shndx != 0) {
+                        sym_addr = load_bias + sym.st_value;
+                    } else {
+                        const char* sname = strs + sym.st_name;
+                        const auto resolved = na::bionic::resolve_symbol(sname);
+                        sym_addr = reinterpret_cast<uint64_t>(resolved.address);
+                        if (resolved.category == na::bionic::SymbolCategory::FallbackStub) {
+                            ++rep.stubbed_symbols;
+                        } else {
+                            ++rep.bionic_symbols_resolved;
+                        }
+                    }
+                }
+                if (rtype == RelocX64::Abs64) {
+                    *slot = sym_addr + static_cast<uint64_t>(r.r_addend);
+                } else {
+                    *slot = sym_addr;
+                }
+                ++rep.relocations_applied;
+                break;
+            }
+            case RelocX64::Copy:
+                break;
+            }
+        }
+        return true;
+    };
+
+    if (!apply_rela_table(dm.rela_vaddr, dm.relasz) ||
+        !apply_rela_table(dm.jmprel_vaddr, dm.pltrelsz)) {
+        rep.status = NA_ELF_RELOC_ERROR;
+        return rep;
+    }
+
+    if (syms && strs) {
+        for (uint32_t i = 0; i < sym_count; ++i) {
+            const auto& sym = syms[i];
+            if (sym.st_shndx == 0 || (dm.strsz > 0 && sym.st_name >= dm.strsz)) {
+                continue;
+            }
+            if (std::string_view(strs + sym.st_name) == "JNI_OnLoad") {
+                rep.has_jni_onload = 1;
+                rep.jni_onload_addr = load_bias + sym.st_value;
+                break;
+            }
+        }
+    }
+
+    for (const auto* ph : parsed.loads) {
+        const uint64_t seg_start = align_down(ph->p_vaddr);
+        const uint64_t seg_end = align_up(ph->p_vaddr + ph->p_memsz);
+        protect_segment(
+            reinterpret_cast<void*>(load_bias + seg_start),
+            static_cast<size_t>(seg_end - seg_start),
+            ph->p_flags);
+    }
+
+    rep.status = NA_ELF_OK;
+    rep.mapped_base = base_addr;
+    rep.mapped_size = span;
+    return rep;
+}

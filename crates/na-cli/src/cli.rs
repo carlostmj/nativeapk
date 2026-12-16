@@ -12,6 +12,10 @@ pub enum CliCommand {
         apk_path: PathBuf,
         run_vm: bool,
     },
+    Elf {
+        apk_path: PathBuf,
+        load_x64: bool,
+    },
     Pack {
         apk_path: PathBuf,
         output: Option<PathBuf>,
@@ -34,6 +38,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             })
         }
         Some("dex") => parse_dex_args(&args[1..]),
+        Some("elf") => parse_elf_args(&args[1..]),
         Some("run") => {
             let apk = args
                 .get(1)
@@ -55,6 +60,17 @@ fn parse_dex_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Dex {
         apk_path: PathBuf::from(apk),
         run_vm,
+    })
+}
+
+fn parse_elf_args(args: &[String]) -> Result<CliCommand, String> {
+    let apk = args
+        .first()
+        .ok_or_else(|| "informe o arquivo .apk: na-cli elf <arquivo.apk> [--load]".to_string())?;
+    let load_x64 = args[1..].iter().any(|a| a == "--load");
+    Ok(CliCommand::Elf {
+        apk_path: PathBuf::from(apk),
+        load_x64,
     })
 }
 
@@ -92,6 +108,7 @@ pub fn print_usage() {
     println!("  na-cli info                           Status dos subsistemas (Rust + C++20 FFI)");
     println!("  na-cli inspect <arquivo.apk>          Inspeciona manifesto, ABIs, DEX e libs do APK");
     println!("  na-cli dex <arquivo.apk> [--vm]       Analisa classes*.dex e (opcional) roda MainActivity na VM");
+    println!("  na-cli elf <arquivo.apk> [--load]     Inspeciona .so ELF e (opcional) mapeia x86_64 na memória");
     println!("  na-cli pack <arquivo.apk> [-o <out>]  Converte o APK em executável standalone");
     println!("  na-cli run <arquivo.apk>              Abre o APK diretamente via stub nativo");
 }

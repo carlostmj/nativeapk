@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(na_native STATIC
     src/platform_detect.cpp
+    src/bionic_bridge.cpp
+    src/elf_loader.cpp
     src/na_native.cpp
 )
 

@@ -6,9 +6,12 @@ pub mod ffi;
 
 pub use android::{
     run_activity_on_create, ActivityLaunchReport, AndroidFrameworkBridge, AndroidLogEntry,
-    AndroidLogLevel, FrameworkClass, RenderedUiElement,
+    AndroidLogLevel, FrameworkClass, JdkClass, RenderedUiElement,
 };
-pub use ffi::{query_native_core, HostArch, HostOs, NativeCoreInfo, SubsystemState};
+pub use ffi::{
+    inspect_elf_bytes, load_elf_x86_64_bytes, query_native_core, ElfArch, ElfInspectReport,
+    ElfLoadReport, ElfStatus, HostArch, HostOs, NativeCoreInfo, SubsystemState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeStage {
@@ -42,7 +45,7 @@ mod tests {
         assert_eq!(info.abi_version, 2);
         assert_ne!(info.host_os, HostOs::Unknown);
         assert_ne!(info.host_arch, HostArch::Unknown);
-        assert_eq!(info.elf_loader_state, SubsystemState::Unimplemented);
+        assert_eq!(info.elf_loader_state, SubsystemState::Experimental);
     }
 
     #[test]
@@ -89,11 +92,11 @@ mod tests {
             ],
         );
 
-        assert_eq!(bridge.logs.len(), 1);
-        assert_eq!(bridge.logs[0].message, "Running!");
+        assert_eq!(bridge.logs().len(), 1);
+        assert_eq!(bridge.logs()[0].message, "Running!");
         assert_eq!(
-            bridge.ui_elements,
-            vec![RenderedUiElement::TextLabel("Olá do APK!".into())]
+            bridge.ui_elements(),
+            &[RenderedUiElement::TextLabel("Olá do APK!".into())]
         );
     }
 }

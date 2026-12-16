@@ -14,7 +14,7 @@ pub use file::{
     DexFile, DexMethodId, DexProto,
 };
 pub use header::{is_valid_dex_magic, parse_dex_header, DexHeaderSummary, DEX_HEADER_SIZE};
-pub use opcode::{BranchCond, DalvikInstruction, DalvikOpcode, IntBinOp, InvokeKind};
+pub use opcode::{BranchCond, DalvikInstruction, DalvikOpcode, IntBinOp, InvokeKind, UnaryOp};
 pub use version::DexVersion;
 pub use vm::{DalvikHostBridge, DalvikValue, DalvikVm, HostCallOutcome, VmExecutionTrace};
 

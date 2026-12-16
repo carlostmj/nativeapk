@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use na_dex::{DalvikHostBridge, DalvikValue, DalvikVm, DexFile, HostCallOutcome, InvokeKind, VmExecutionTrace};
+use na_dex::{DalvikValue, HostCallOutcome};
 
 /// Nível de log do `android.util.Log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,13 +38,14 @@ impl fmt::Display for AndroidLogLevel {
     }
 }
 
-/// Classes do Android Framework / JDK com stubs implementados na Etapa 2.
+/// Classes do Android Framework com stubs implementados na Etapa 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameworkClass {
     Log,
     Activity,
     TextView,
     StringBuilder,
+    System,
     Object,
     Unknown,
 }
@@ -58,13 +59,13 @@ impl FrameworkClass {
             | "Landroidx/activity/ComponentActivity;" => Self::Activity,
             "Landroid/widget/TextView;" => Self::TextView,
             "Ljava/lang/StringBuilder;" => Self::StringBuilder,
+            "Ljava/lang/System;" => Self::System,
             "Ljava/lang/Object;" => Self::Object,
             _ => Self::Unknown,
         }
     }
 }
 
-/// Elementos de UI capturados durante a execução de `onCreate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderedUiElement {
     TextLabel(String),
@@ -79,17 +80,17 @@ pub struct AndroidLogEntry {
 }
 
 #[derive(Debug, Default)]
-pub struct AndroidFrameworkBridge {
+pub struct FrameworkState {
     pub logs: Vec<AndroidLogEntry>,
     pub ui_elements: Vec<RenderedUiElement>,
+    pub loaded_libraries: Vec<String>,
     text_views: BTreeMap<u32, String>,
     string_builders: BTreeMap<u32, String>,
 }
 
-impl DalvikHostBridge for AndroidFrameworkBridge {
-    fn on_invoke(
+impl FrameworkState {
+    pub fn handle_invoke(
         &mut self,
-        _kind: InvokeKind,
         class_desc: &str,
         method_name: &str,
         args: &[DalvikValue],
@@ -102,12 +103,11 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
             FrameworkClass::Activity => self.handle_activity(method_name, args),
             FrameworkClass::TextView => self.handle_text_view(method_name, args),
             FrameworkClass::StringBuilder => self.handle_string_builder(method_name, args),
+            FrameworkClass::System => self.handle_system(method_name, args),
             FrameworkClass::Object | FrameworkClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
-}
 
-impl AndroidFrameworkBridge {
     fn handle_log(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(level) = AndroidLogLevel::from_method(method_name) else {
             return HostCallOutcome::Unhandled;
@@ -193,74 +193,19 @@ impl AndroidFrameworkBridge {
             _ => HostCallOutcome::Unhandled,
         }
     }
-}
 
-#[derive(Debug, Clone, Default)]
-pub struct ActivityLaunchReport {
-    pub main_activity: String,
-    pub executed: bool,
-    pub instructions_executed: usize,
-    pub logs: Vec<AndroidLogEntry>,
-    pub ui_elements: Vec<RenderedUiElement>,
-    pub unhandled_calls: Vec<String>,
-    pub error: Option<String>,
-}
-
-/// Tenta instanciar `main_activity` e executar `onCreate(null)` nos `DexFile` fornecidos.
-pub fn run_activity_on_create(dex_files: &[DexFile], main_activity: &str) -> ActivityLaunchReport {
-    let mut report = ActivityLaunchReport {
-        main_activity: main_activity.to_string(),
-        ..Default::default()
-    };
-
-    for dex in dex_files {
-        if dex.find_class(main_activity).is_none() {
-            continue;
-        }
-        let mut vm = DalvikVm::default();
-        let mut bridge = AndroidFrameworkBridge::default();
-        let mut trace = VmExecutionTrace::default();
-
-        let activity_obj = vm.alloc_object(DexFile::to_descriptor(main_activity));
-        if let Ok((_, init_m)) = dex.find_method_in_class(main_activity, "<init>") {
-            if let Err(e) = vm.execute_method(
-                dex,
-                &init_m,
-                std::slice::from_ref(&activity_obj),
-                &mut bridge,
-                &mut trace,
-            ) {
-                report.error = Some(e.to_string());
-            }
-        }
-
-        match dex.find_method_in_class(main_activity, "onCreate") {
-            Ok((_, on_create)) => {
-                report.executed = true;
-                if let Err(e) = vm.execute_method(
-                    dex,
-                    &on_create,
-                    &[activity_obj, DalvikValue::Null],
-                    &mut bridge,
-                    &mut trace,
-                ) {
-                    report.error = Some(e.to_string());
+    fn handle_system(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        match method_name {
+            "loadLibrary" => {
+                let lib = args.first().map(DalvikValue::as_display).unwrap_or_default();
+                if !lib.is_empty() {
+                    self.loaded_libraries.push(lib);
                 }
+                HostCallOutcome::Handled(DalvikValue::Void)
             }
-            Err(e) => {
-                report.error = Some(e.to_string());
-            }
+            "currentTimeMillis" => HostCallOutcome::Handled(DalvikValue::Long(1_700_000_000_000)),
+            "nanoTime" => HostCallOutcome::Handled(DalvikValue::Long(1_000_000)),
+            _ => HostCallOutcome::Unhandled,
         }
-
-        report.instructions_executed = trace.instructions_executed;
-        report.logs = bridge.logs;
-        report.ui_elements = bridge.ui_elements;
-        report.unhandled_calls = trace.unhandled_calls;
-        return report;
     }
-
-    report.error = Some(format!(
-        "classe `{main_activity}` não encontrada nos classes*.dex"
-    ));
-    report
 }
