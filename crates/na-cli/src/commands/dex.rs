@@ -145,6 +145,12 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                         session.gl_draw_calls(),
                         session.gl_call_names().join(", ")
                     );
+                    if frame_res.is_err() && !session.recent_calls().is_empty() {
+                        println!(
+                            "  Últimas chamadas GL frame: {}",
+                            session.recent_calls().join(" -> ")
+                        );
+                    }
                     if !session.unhandled_calls().is_empty() {
                         println!(
                             "  Pendentes após GL frame ({}): {}",

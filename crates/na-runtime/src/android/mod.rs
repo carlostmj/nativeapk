@@ -82,6 +82,66 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
             self.context.gl_surface_requested = true;
             return HostCallOutcome::Handled(DalvikValue::Int(1));
         }
+        if class_desc.starts_with('[') && method_name == "clone" {
+            if let Some(DalvikValue::Object { id, class_name }) = args.first() {
+                if let Some(src) = arrays.get(id).cloned() {
+                    let new_id = arrays.keys().max().copied().unwrap_or(50_000) + 1;
+                    arrays.insert(new_id, src);
+                    return HostCallOutcome::Handled(DalvikValue::Object {
+                        id: new_id,
+                        class_name: class_name.clone(),
+                    });
+                }
+            }
+            return HostCallOutcome::Handled(args.first().cloned().unwrap_or(DalvikValue::Null));
+        }
+        if matches!(
+            class_desc,
+            "Landroid/opengl/GLES20;"
+                | "Landroid/opengl/GLES30;"
+                | "Ljavax/microedition/khronos/opengles/GL10;"
+        ) && matches!(method_name, "glGetShaderiv" | "glGetProgramiv" | "glGetIntegerv")
+        {
+            let write_val = if method_name == "glGetIntegerv" { 4096 } else { 1 };
+            for candidate in [args.get(2), args.get(1)].into_iter().flatten() {
+                if let DalvikValue::Object { id, .. } = candidate {
+                    if let Some(vec) = arrays.get_mut(id) {
+                        if let Some(slot) = vec.first_mut() {
+                            *slot = DalvikValue::Int(write_val);
+                        }
+                    }
+                    self.jdk.set_buffer_first_int(*id, write_val);
+                }
+            }
+            self.context.gl_draw_calls += 1;
+            self.context.gl_call_names.push(method_name.to_string());
+            return HostCallOutcome::Handled(DalvikValue::Void);
+        }
+        if class_desc == "Landroid/view/InputDevice;" && method_name == "getDeviceIds" {
+            let new_id = arrays.keys().max().copied().unwrap_or(50_000) + 1;
+            arrays.insert(new_id, Vec::new());
+            return HostCallOutcome::Handled(DalvikValue::Object {
+                id: new_id,
+                class_name: "[I".into(),
+            });
+        }
+        if class_desc == "Ljava/lang/String;" && method_name == "split" {
+            let s = args.first().map(DalvikValue::as_display).unwrap_or_default();
+            let sep = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            let parts: Vec<DalvikValue> = if sep.is_empty() {
+                vec![DalvikValue::String(s)]
+            } else {
+                s.split(&sep)
+                    .map(|p| DalvikValue::String(p.to_string()))
+                    .collect()
+            };
+            let new_id = arrays.keys().max().copied().unwrap_or(50_000) + 1;
+            arrays.insert(new_id, parts);
+            return HostCallOutcome::Handled(DalvikValue::Object {
+                id: new_id,
+                class_name: "[Ljava/lang/String;".into(),
+            });
+        }
         self.on_invoke(kind, class_desc, method_name, args)
     }
 }
@@ -209,7 +269,7 @@ impl DalvikSession {
             class_name: "Ljavax/microedition/khronos/opengles/GL10;".into(),
         };
         let before = self.trace.instructions_executed;
-        self.vm.max_steps = self.trace.instructions_executed.saturating_add(10_000);
+        self.vm.max_steps = self.trace.instructions_executed.saturating_add(200_000);
         if let Ok((_, m)) = self
             .dex
             .find_method_in_class_with_proto(class_name, "onDrawFrame", None)

@@ -9,8 +9,11 @@ pub enum JdkClass {
     HashMap,
     HashSet,
     ArrayList,
+    Iterator,
     CopyOnWriteArraySet,
     AtomicReference,
+    AtomicInteger,
+    Executor,
     WeakReference,
     Thread,
     File,
@@ -24,6 +27,9 @@ pub enum JdkClass {
     Math,
     BoxedNumber,
     Arrays,
+    NioBuffer,
+    IoWriter,
+    Runnable,
     Unknown,
 }
 
@@ -38,10 +44,18 @@ impl JdkClass {
             "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => Self::HashSet,
             "Ljava/util/ArrayList;"
             | "Ljava/util/LinkedList;"
+            | "Ljava/util/List;"
+            | "Ljava/util/Collection;"
+            | "Ljava/util/Set;"
             | "Ljava/util/AbstractList;"
             | "Ljava/util/AbstractCollection;" => Self::ArrayList,
+            "Ljava/util/Iterator;" => Self::Iterator,
             "Ljava/util/concurrent/CopyOnWriteArraySet;" => Self::CopyOnWriteArraySet,
             "Ljava/util/concurrent/atomic/AtomicReference;" => Self::AtomicReference,
+            "Ljava/util/concurrent/atomic/AtomicInteger;" => Self::AtomicInteger,
+            "Ljava/util/concurrent/SynchronousQueue;"
+            | "Ljava/util/concurrent/ThreadPoolExecutor;"
+            | "Ljava/util/concurrent/Executor;" => Self::Executor,
             "Ljava/lang/ref/WeakReference;" => Self::WeakReference,
             "Ljava/lang/Thread;" => Self::Thread,
             "Ljava/io/File;" => Self::File,
@@ -51,16 +65,28 @@ impl JdkClass {
             "Ljava/lang/Throwable;"
             | "Ljava/lang/Exception;"
             | "Ljava/lang/RuntimeException;"
+            | "Ljava/lang/Error;"
+            | "Ljava/io/IOException;"
             | "Ljava/lang/IllegalStateException;"
             | "Ljava/lang/IllegalArgumentException;" => Self::Throwable,
-            "Ljava/util/regex/Pattern;" => Self::Pattern,
+            "Ljava/util/regex/Pattern;" | "Ljava/util/regex/Matcher;" => Self::Pattern,
             "Ljava/lang/Enum;" => Self::Enum,
             "Ljava/util/Random;" => Self::Random,
             "Ljava/lang/Math;" => Self::Math,
-            "Ljava/lang/Long;" | "Ljava/lang/Integer;" | "Ljava/lang/Boolean;" | "Ljava/lang/Float;" => {
-                Self::BoxedNumber
-            }
+            "Ljava/lang/Long;"
+            | "Ljava/lang/Integer;"
+            | "Ljava/lang/Boolean;"
+            | "Ljava/lang/Float;"
+            | "Ljava/lang/Character;" => Self::BoxedNumber,
             "Ljava/util/Arrays;" => Self::Arrays,
+            "Ljava/nio/ByteBuffer;"
+            | "Ljava/nio/ByteOrder;"
+            | "Ljava/nio/IntBuffer;"
+            | "Ljava/nio/FloatBuffer;"
+            | "Ljava/nio/ShortBuffer;"
+            | "Ljava/nio/Buffer;" => Self::NioBuffer,
+            "Ljava/io/StringWriter;" | "Ljava/io/PrintWriter;" => Self::IoWriter,
+            "Ljava/lang/Runnable;" => Self::Runnable,
             _ => Self::Unknown,
         }
     }
@@ -72,9 +98,27 @@ pub struct JdkStore {
     sets: BTreeMap<u32, BTreeSet<String>>,
     lists: BTreeMap<u32, Vec<DalvikValue>>,
     refs: BTreeMap<u32, DalvikValue>,
+    ints: BTreeMap<u32, i32>,
+    buffers: BTreeMap<u32, Vec<DalvikValue>>,
+    iterators: BTreeMap<u32, (Vec<DalvikValue>, usize)>,
+    next_alloc_id: u32,
 }
 
 impl JdkStore {
+    fn alloc_id(&mut self) -> u32 {
+        self.next_alloc_id = self.next_alloc_id.max(20_000) + 1;
+        self.next_alloc_id
+    }
+
+    pub fn set_buffer_first_int(&mut self, id: u32, val: i32) {
+        let buf = self.buffers.entry(id).or_insert_with(|| vec![DalvikValue::Int(0)]);
+        if buf.is_empty() {
+            buf.push(DalvikValue::Int(val));
+        } else {
+            buf[0] = DalvikValue::Int(val);
+        }
+    }
+
     pub fn handle_invoke(
         &mut self,
         class_desc: &str,
@@ -86,9 +130,12 @@ impl JdkStore {
             JdkClass::HashMap => self.handle_map(method_name, args),
             JdkClass::HashSet | JdkClass::CopyOnWriteArraySet => self.handle_set(method_name, args),
             JdkClass::ArrayList => self.handle_list(method_name, args),
+            JdkClass::Iterator => self.handle_iterator(method_name, args),
             JdkClass::AtomicReference | JdkClass::WeakReference => {
                 self.handle_ref(method_name, args)
             }
+            JdkClass::AtomicInteger => self.handle_atomic_int(method_name, args),
+            JdkClass::Executor => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Thread => handle_thread(method_name),
             JdkClass::File => handle_file(method_name),
             JdkClass::StackTraceElement => handle_stack_trace_element(method_name),
@@ -101,6 +148,9 @@ impl JdkStore {
             JdkClass::Math => handle_math(method_name, args),
             JdkClass::BoxedNumber => handle_boxed_number(method_name, args),
             JdkClass::Arrays => handle_arrays(method_name, args),
+            JdkClass::NioBuffer => self.handle_nio_buffer(class_desc, method_name, args),
+            JdkClass::IoWriter => handle_io_writer(method_name, args),
+            JdkClass::Runnable => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
@@ -151,11 +201,55 @@ impl JdkStore {
                 let empty = self.maps.get(&id).map(|m| m.is_empty()).unwrap_or(true);
                 HostCallOutcome::Handled(DalvikValue::Int(i32::from(empty)))
             }
+            "addFirst" => {
+                let item = args.get(1).cloned().unwrap_or(DalvikValue::Null);
+                self.lists.entry(id).or_default().insert(0, item);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "toArray" => {
+                let out_id = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        DalvikValue::Object { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(id);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: out_id,
+                    class_name: "[Ljava/lang/Object;".into(),
+                })
+            }
             "clear" => {
                 if let Some(m) = self.maps.get_mut(&id) {
                     m.clear();
                 }
                 HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "values" => {
+                let vals: Vec<DalvikValue> = self
+                    .maps
+                    .get(&id)
+                    .map(|m| m.values().cloned().collect())
+                    .unwrap_or_default();
+                let list_id = self.alloc_id();
+                self.lists.insert(list_id, vals);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: list_id,
+                    class_name: "Ljava/util/Collection;".into(),
+                })
+            }
+            "keySet" => {
+                let keys: Vec<DalvikValue> = self
+                    .maps
+                    .get(&id)
+                    .map(|m| m.keys().cloned().map(DalvikValue::String).collect())
+                    .unwrap_or_default();
+                let list_id = self.alloc_id();
+                self.lists.insert(list_id, keys);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: list_id,
+                    class_name: "Ljava/util/Set;".into(),
+                })
             }
             _ => HostCallOutcome::Unhandled,
         }
@@ -224,6 +318,24 @@ impl JdkStore {
                 self.lists.entry(id).or_default().push(item);
                 HostCallOutcome::Handled(DalvikValue::Int(1))
             }
+            "addFirst" => {
+                let item = args.get(1).cloned().unwrap_or(DalvikValue::Null);
+                self.lists.entry(id).or_default().insert(0, item);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "toArray" => {
+                let out_id = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        DalvikValue::Object { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(id);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: out_id,
+                    class_name: "[Ljava/lang/Object;".into(),
+                })
+            }
             "clear" => {
                 if let Some(l) = self.lists.get_mut(&id) {
                     l.clear();
@@ -280,7 +392,88 @@ impl JdkStore {
                     .unwrap_or(true);
                 HostCallOutcome::Handled(DalvikValue::Int(i32::from(empty)))
             }
+            "iterator" => {
+                let snapshot = self
+                    .lists
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| {
+                        self.sets
+                            .get(&id)
+                            .map(|s| s.iter().cloned().map(DalvikValue::String).collect())
+                    })
+                    .unwrap_or_default();
+                let iter_id = self.alloc_id();
+                self.iterators.insert(iter_id, (snapshot, 0));
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: iter_id,
+                    class_name: "Ljava/util/Iterator;".into(),
+                })
+            }
             _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_iterator(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        let Some(id) = obj_id(args.first()) else {
+            return match method_name {
+                "hasNext" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                _ => HostCallOutcome::Handled(DalvikValue::Null),
+            };
+        };
+        match method_name {
+            "hasNext" => {
+                let has = self
+                    .iterators
+                    .get(&id)
+                    .map(|(v, idx)| *idx < v.len())
+                    .unwrap_or(false);
+                HostCallOutcome::Handled(DalvikValue::Int(i32::from(has)))
+            }
+            "next" => {
+                let val = self
+                    .iterators
+                    .get_mut(&id)
+                    .and_then(|(v, idx)| {
+                        let item = v.get(*idx).cloned();
+                        *idx += 1;
+                        item
+                    })
+                    .unwrap_or(DalvikValue::Null);
+                HostCallOutcome::Handled(val)
+            }
+            "remove" => HostCallOutcome::Handled(DalvikValue::Void),
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_atomic_int(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        let Some(id) = obj_id(args.first()) else {
+            return HostCallOutcome::Handled(DalvikValue::Int(0));
+        };
+        match method_name {
+            "<init>" => {
+                let v = args.get(1).map(DalvikValue::as_int).unwrap_or(0);
+                self.ints.insert(id, v);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "get" => HostCallOutcome::Handled(DalvikValue::Int(*self.ints.get(&id).unwrap_or(&0))),
+            "set" => {
+                let v = args.get(1).map(DalvikValue::as_int).unwrap_or(0);
+                self.ints.insert(id, v);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "incrementAndGet" | "getAndIncrement" => {
+                let entry = self.ints.entry(id).or_insert(0);
+                let prev = *entry;
+                *entry += 1;
+                HostCallOutcome::Handled(DalvikValue::Int(if method_name == "incrementAndGet" {
+                    *entry
+                } else {
+                    prev
+                }))
+            }
+            _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
         }
     }
 
@@ -316,6 +509,91 @@ impl JdkStore {
             }
             _ => HostCallOutcome::Unhandled,
         }
+    }
+
+    fn handle_nio_buffer(
+        &mut self,
+        class_desc: &str,
+        method_name: &str,
+        args: &[DalvikValue],
+    ) -> HostCallOutcome {
+        if class_desc == "Ljava/nio/ByteOrder;" {
+            return HostCallOutcome::Handled(DalvikValue::Object {
+                id: 9020,
+                class_name: "Ljava/nio/ByteOrder;".into(),
+            });
+        }
+        match method_name {
+            "allocateDirect" | "allocate" => {
+                let cap = args.first().map(DalvikValue::as_int).unwrap_or(4).clamp(1, 4096) as usize;
+                let id = self.alloc_id();
+                self.buffers.insert(id, vec![DalvikValue::Int(0); cap]);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: class_desc.to_string(),
+                })
+            }
+            "order" | "position" | "limit" | "clear" | "flip" | "rewind" | "mark" => {
+                HostCallOutcome::Handled(args.first().cloned().unwrap_or(DalvikValue::Null))
+            }
+            "asIntBuffer" | "asFloatBuffer" | "asShortBuffer" => {
+                let target_cls = match method_name {
+                    "asIntBuffer" => "Ljava/nio/IntBuffer;",
+                    "asFloatBuffer" => "Ljava/nio/FloatBuffer;",
+                    _ => "Ljava/nio/ShortBuffer;",
+                };
+                let id = obj_id(args.first()).unwrap_or_else(|| self.alloc_id());
+                self.buffers.entry(id).or_insert_with(|| vec![DalvikValue::Int(0); 16]);
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: target_cls.into(),
+                })
+            }
+            "get" => {
+                let id = obj_id(args.first()).unwrap_or(0);
+                let idx = args.get(1).map(DalvikValue::as_int).unwrap_or(0).max(0) as usize;
+                let val = self
+                    .buffers
+                    .get(&id)
+                    .and_then(|b| b.get(idx).cloned())
+                    .unwrap_or(DalvikValue::Int(0));
+                HostCallOutcome::Handled(val)
+            }
+            "put" => {
+                if let Some(id) = obj_id(args.first()) {
+                    if args.len() >= 3 {
+                        let idx = args.get(1).map(DalvikValue::as_int).unwrap_or(0).max(0) as usize;
+                        let v = args.get(2).cloned().unwrap_or(DalvikValue::Int(0));
+                        let buf = self.buffers.entry(id).or_default();
+                        if idx >= buf.len() {
+                            buf.resize(idx + 1, DalvikValue::Int(0));
+                        }
+                        buf[idx] = v;
+                    } else if let Some(v) = args.get(1) {
+                        let buf = self.buffers.entry(id).or_default();
+                        if buf.is_empty() {
+                            buf.push(v.clone());
+                        } else {
+                            buf[0] = v.clone();
+                        }
+                    }
+                }
+                HostCallOutcome::Handled(args.first().cloned().unwrap_or(DalvikValue::Null))
+            }
+            "capacity" | "remaining" => {
+                let id = obj_id(args.first()).unwrap_or(0);
+                let len = self.buffers.get(&id).map(|b| b.len() as i32).unwrap_or(0);
+                HostCallOutcome::Handled(DalvikValue::Int(len))
+            }
+            _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
+        }
+    }
+}
+
+fn handle_io_writer(method_name: &str, _args: &[DalvikValue]) -> HostCallOutcome {
+    match method_name {
+        "toString" => HostCallOutcome::Handled(DalvikValue::String(String::new())),
+        _ => HostCallOutcome::Handled(DalvikValue::Void),
     }
 }
 
@@ -353,6 +631,15 @@ fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
             let from = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
             let to = args.get(2).map(DalvikValue::as_display).unwrap_or_default();
             HostCallOutcome::Handled(DalvikValue::String(s.replace(&from, &to)))
+        }
+        "charAt" => {
+            let idx = args.get(1).map(DalvikValue::as_int).unwrap_or(-1);
+            let ch = if idx >= 0 {
+                s.chars().nth(idx as usize).map(|c| c as i32).unwrap_or(0)
+            } else {
+                0
+            };
+            HostCallOutcome::Handled(DalvikValue::Int(ch))
         }
         "valueOf" => HostCallOutcome::Handled(DalvikValue::String(s)),
         _ => HostCallOutcome::Unhandled,
@@ -417,6 +704,7 @@ fn handle_class(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
             let s = args.first().map(DalvikValue::as_display).unwrap_or_default();
             HostCallOutcome::Handled(DalvikValue::String(s))
         }
+        "getResource" | "getResourceAsStream" => HostCallOutcome::Handled(DalvikValue::Null),
         _ => HostCallOutcome::Unhandled,
     }
 }
@@ -442,6 +730,8 @@ fn handle_pattern(method_name: &str) -> HostCallOutcome {
             id: 9004,
             class_name: "Ljava/util/regex/Matcher;".into(),
         }),
+        "find" | "matches" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+        "group" => HostCallOutcome::Handled(DalvikValue::String(String::new())),
         _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
     }
 }
@@ -523,7 +813,7 @@ fn handle_boxed_number(method_name: &str, args: &[DalvikValue]) -> HostCallOutco
             let v = args.first().cloned().unwrap_or(DalvikValue::Int(0));
             HostCallOutcome::Handled(v)
         }
-        "intValue" | "booleanValue" => {
+        "intValue" | "booleanValue" | "charValue" => {
             HostCallOutcome::Handled(DalvikValue::Int(args.first().map(DalvikValue::as_int).unwrap_or(0)))
         }
         "longValue" => {

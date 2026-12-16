@@ -321,8 +321,12 @@ pub fn show_app_window(
                 if app_drives_gl {
                     if let Some(ref mut sess) = session {
                         gl_begin_frame(w, h);
-                        let _ = sess.step_gl_draw_frame();
-                        gl_end_frame();
+                        if sess.step_gl_draw_frame().is_err() {
+                            app_drives_gl = false;
+                            gl_render_frame(w, h, phase);
+                        } else {
+                            gl_end_frame();
+                        }
                     }
                 } else {
                     gl_render_frame(w, h, phase);

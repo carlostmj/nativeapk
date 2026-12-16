@@ -91,6 +91,7 @@ pub struct DalvikVm {
     static_fields: BTreeMap<String, DalvikValue>,
     arrays: BTreeMap<u32, Vec<DalvikValue>>,
     initialized_classes: BTreeSet<String>,
+    constructor_targets: BTreeMap<u32, String>,
     pub max_steps: usize,
 }
 
@@ -102,6 +103,7 @@ impl Default for DalvikVm {
             static_fields: BTreeMap::new(),
             arrays: BTreeMap::new(),
             initialized_classes: BTreeSet::new(),
+            constructor_targets: BTreeMap::new(),
             max_steps: 50_000,
         }
     }
@@ -442,6 +444,44 @@ impl DalvikVm {
         Ok(DalvikValue::Void)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_class_zero_arg(
+        &mut self,
+        dex: &DexFile,
+        cls_desc: &str,
+        bridge: &mut dyn DalvikHostBridge,
+        trace: &mut VmExecutionTrace,
+        depth: usize,
+    ) -> Result<DalvikValue, DexError> {
+        self.ensure_clinit(dex, cls_desc, bridge, trace, depth)?;
+        let instance = self.alloc_object(cls_desc.to_string());
+        if let Some(cls_def) = dex.find_class(cls_desc).cloned() {
+            if let Ok(data) = dex.parse_class_data(&cls_def) {
+                for m in data.direct_methods {
+                    if let Some(meta) = dex.methods.get(m.method_idx as usize) {
+                        let no_params = dex
+                            .protos
+                            .get(meta.proto_idx as usize)
+                            .map(|p| p.params.is_empty())
+                            .unwrap_or(false);
+                        if meta.name == "<init>" && no_params && m.code.is_some() {
+                            let _ = self.execute_method_depth(
+                                dex,
+                                &m,
+                                std::slice::from_ref(&instance),
+                                bridge,
+                                trace,
+                                depth + 1,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(instance)
+    }
+
     fn ensure_clinit(
         &mut self,
         dex: &DexFile,
@@ -534,7 +574,42 @@ impl DalvikVm {
             }
         }
 
-        // 2. Delega para os stubs do Android Framework / JDK (com acesso a arrays Dalvik).
+        // 2. Reflexão básica Java (`Class.forName` / `Class.newInstance` / `Class.getConstructor` / `Constructor.newInstance`).
+        if method_meta.class_type == "Ljava/lang/Class;"
+            && matches!(method_meta.name.as_str(), "forName" | "newInstance" | "getConstructor" | "getDeclaredConstructor")
+        {
+            let cls_desc = match call_args.first() {
+                Some(DalvikValue::String(s)) => DexFile::to_descriptor(s),
+                Some(DalvikValue::Object { class_name, .. }) => class_name.clone(),
+                _ => "Ljava/lang/Object;".into(),
+            };
+            if method_meta.name == "forName" {
+                return Ok(DalvikValue::String(cls_desc));
+            }
+            if method_meta.name == "getConstructor" || method_meta.name == "getDeclaredConstructor" {
+                let ctor = self.alloc_object("Ljava/lang/reflect/Constructor;");
+                if let DalvikValue::Object { id, .. } = &ctor {
+                    self.constructor_targets.insert(*id, cls_desc);
+                }
+                return Ok(ctor);
+            }
+            return self.instantiate_class_zero_arg(dex, &cls_desc, bridge, trace, depth);
+        }
+        if method_meta.class_type == "Ljava/lang/reflect/Constructor;"
+            && method_meta.name == "newInstance"
+        {
+            let cls_desc = match call_args.first() {
+                Some(DalvikValue::Object { id, .. }) => self
+                    .constructor_targets
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "Ljava/lang/Object;".into()),
+                _ => "Ljava/lang/Object;".into(),
+            };
+            return self.instantiate_class_zero_arg(dex, &cls_desc, bridge, trace, depth);
+        }
+
+        // 3. Delega para os stubs do Android Framework / JDK (com acesso a arrays Dalvik).
         match bridge.on_invoke_with_arrays(
             kind,
             &method_meta.class_type,

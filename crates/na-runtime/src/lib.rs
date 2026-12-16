@@ -164,4 +164,47 @@ mod tests {
         clear_native_assets();
         assert_eq!(native_asset_count(), 0);
     }
+
+    #[test]
+    fn nio_int_buffer_and_shader_status_work_together() {
+        use std::collections::BTreeMap;
+        use na_dex::{DalvikHostBridge, DalvikValue, HostCallOutcome, InvokeKind};
+
+        let mut bridge = AndroidFrameworkBridge::default();
+        let mut arrays = BTreeMap::new();
+
+        let HostCallOutcome::Handled(bb) = bridge.on_invoke(
+            InvokeKind::Static,
+            "Ljava/nio/ByteBuffer;",
+            "allocateDirect",
+            &[DalvikValue::Int(4)],
+        ) else {
+            panic!("esperava ByteBuffer");
+        };
+        let HostCallOutcome::Handled(intbuf) = bridge.on_invoke(
+            InvokeKind::Virtual,
+            "Ljava/nio/ByteBuffer;",
+            "asIntBuffer",
+            std::slice::from_ref(&bb),
+        ) else {
+            panic!("esperava IntBuffer");
+        };
+
+        bridge.on_invoke_with_arrays(
+            InvokeKind::Static,
+            "Landroid/opengl/GLES20;",
+            "glGetShaderiv",
+            &[DalvikValue::Int(2), DalvikValue::Int(0x8B81), intbuf.clone()],
+            &mut arrays,
+        );
+        let HostCallOutcome::Handled(status) = bridge.on_invoke(
+            InvokeKind::Virtual,
+            "Ljava/nio/IntBuffer;",
+            "get",
+            &[intbuf, DalvikValue::Int(0)],
+        ) else {
+            panic!("esperava retorno de IntBuffer.get");
+        };
+        assert_eq!(status, DalvikValue::Int(1));
+    }
 }

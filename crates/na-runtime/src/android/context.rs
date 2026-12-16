@@ -330,6 +330,14 @@ impl ContextState {
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
             "glGetError" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+            "glCreateProgram" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+            "glCreateShader" => HostCallOutcome::Handled(DalvikValue::Int(2)),
+            "glGetUniformLocation" | "glGetAttribLocation" => {
+                HostCallOutcome::Handled(DalvikValue::Int(1))
+            }
+            "glGetShaderInfoLog" | "glGetProgramInfoLog" => {
+                HostCallOutcome::Handled(DalvikValue::String(String::new()))
+            }
             _ => HostCallOutcome::Handled(DalvikValue::Void),
         }
     }

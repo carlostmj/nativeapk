@@ -64,7 +64,9 @@ impl FrameworkClass {
             | "Landroidx/appcompat/app/AppCompatActivity;"
             | "Landroidx/activity/ComponentActivity;" => Self::Activity,
             "Landroid/widget/TextView;" => Self::TextView,
-            "Landroid/view/View;" | "Landroid/view/ViewGroup;" => Self::View,
+            "Landroid/view/View;"
+            | "Landroid/view/ViewGroup;"
+            | "Landroid/widget/FrameLayout$LayoutParams;" => Self::View,
             "Landroid/view/ViewConfiguration;" => Self::ViewConfiguration,
             "Ljava/lang/StringBuilder;" => Self::StringBuilder,
             "Ljava/lang/System;" => Self::System,
@@ -146,6 +148,14 @@ impl FrameworkState {
             FrameworkClass::Object if method_name == "<init>" => {
                 HostCallOutcome::Handled(DalvikValue::Void)
             }
+            FrameworkClass::Object if method_name == "hashCode" => {
+                let hash = match args.first() {
+                    Some(DalvikValue::Object { id, .. }) => *id as i32,
+                    Some(other) => other.as_int(),
+                    None => 0,
+                };
+                HostCallOutcome::Handled(DalvikValue::Int(hash))
+            }
             FrameworkClass::Object if method_name == "getClass" => {
                 let cls_desc = match args.first() {
                     Some(DalvikValue::Object { class_name, .. }) => class_name.clone(),
@@ -190,6 +200,8 @@ impl FrameworkState {
             | "runOnUiThread"
             | "setRequestedOrientation"
             | "setVolumeControlStream" => HostCallOutcome::Handled(DalvikValue::Void),
+            "requestWindowFeature" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+            "isInMultiWindowMode" => HostCallOutcome::Handled(DalvikValue::Int(0)),
             "getOnBackInvokedDispatcher" => HostCallOutcome::Handled(DalvikValue::Object {
                 id: 2021,
                 class_name: "Landroid/window/OnBackInvokedDispatcher;".into(),
