@@ -581,6 +581,14 @@ impl DalvikVm {
             return Ok(DalvikValue::Void);
         };
         let mut sig = dex.method_display(method_idx as u32);
+        if std::env::var_os("NA_TRACE_MESSAGES").is_some()
+            && (method_meta.class_type == "Landroid/os/Message;"
+                || method_meta.class_type == "Landroid/os/Handler;"
+                || method_meta.name == "sendToTarget")
+        {
+            let p = dex.protos.get(method_meta.proto_idx as usize);
+            eprintln!("[na-message] {kind:?} {} proto={p:?} args={call_args:?}", dex.method_display(method_idx as u32));
+        }
         if (method_meta.name == "k" || (method_meta.class_type == "Lz;" && method_meta.name == "<init>"))
             && std::env::var_os("NA_TRACE_CALLS").is_some()
         {

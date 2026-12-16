@@ -356,6 +356,23 @@ impl DalvikSession {
                     .map_err(|e| e.to_string())?;
             }
         }
+        // Android's Message.obtain(handler, runnable) posts callbacks to the
+        // main looper. Run those callbacks synchronously after surface delivery
+        // so Unity can continue initializing without a host Android thread.
+        let pending = std::mem::take(&mut self.bridge.context.pending_runnables);
+        for runnable in pending {
+            let DalvikValue::Object { class_name, .. } = &runnable else { continue };
+            if let Some((didx, method)) = find_method_across_dexes(&self.dexes, class_name, "run") {
+                self.vm.execute_method_multi(
+                    &self.dexes,
+                    didx,
+                    &method,
+                    &[runnable],
+                    &mut self.bridge,
+                    &mut self.trace,
+                ).map_err(|e| e.to_string())?;
+            }
+        }
         Ok(self.trace.instructions_executed.saturating_sub(before))
     }
 
@@ -451,6 +468,37 @@ impl DalvikSession {
                 .map_err(|e| e.to_string())?;
         }
         Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    /// Call Unity's exported frame entrypoint while the host GL context is current.
+    pub fn step_unity_native_render(&mut self) -> Result<bool, String> {
+        let Some(player) = self.bridge.context.surface_callbacks.first().cloned() else {
+            return Ok(false);
+        };
+        match self.bridge.on_invoke(
+            InvokeKind::Virtual,
+            "Lcom/unity3d/player/UnityPlayer;",
+            "nativeRender",
+            &[player],
+        ) {
+            HostCallOutcome::Handled(_) => Ok(true),
+            HostCallOutcome::Unhandled => Ok(false),
+        }
+    }
+
+    pub fn step_unity_native_resume(&mut self) -> Result<bool, String> {
+        let Some(player) = self.bridge.context.surface_callbacks.first().cloned() else {
+            return Ok(false);
+        };
+        match self.bridge.on_invoke(
+            InvokeKind::Virtual,
+            "Lcom/unity3d/player/UnityPlayer;",
+            "nativeResume",
+            &[player],
+        ) {
+            HostCallOutcome::Handled(_) => Ok(true),
+            HostCallOutcome::Unhandled => Ok(false),
+        }
     }
 }
 

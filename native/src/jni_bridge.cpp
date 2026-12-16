@@ -43,6 +43,8 @@ struct JniRuntimeState {
     std::unordered_map<uintptr_t, std::string> classes;
     std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<uintptr_t, std::string> strings;
+    std::unordered_map<uintptr_t, std::string> method_names;
+    std::unordered_map<uintptr_t, size_t> iterator_positions;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
     std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
     na::jni::JniCounters counters{};
@@ -52,6 +54,8 @@ JniRuntimeState& state() {
     static JniRuntimeState s;
     return s;
 }
+
+constexpr uintptr_t kJniOpaqueObject = 0x2000;
 
 void* g_vm_vtable[8]{};
 void* g_env_vtable[232]{};
@@ -119,16 +123,46 @@ void* impl_find_class(const char* name) noexcept {
     }
 }
 
-void* impl_get_method_id() noexcept {
+void* impl_get_method_id(const char* name) noexcept {
     try {
         auto& st = state();
         std::lock_guard lock(st.mu);
         const uintptr_t h = st.next_handle++;
+        st.method_names[h] = name ? name : "";
         ++st.counters.methods_resolved;
         return reinterpret_cast<void*>(h);
     } catch (...) {
         return nullptr;
     }
+}
+
+std::string impl_method_name(void* method_id) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.method_names.find(reinterpret_cast<uintptr_t>(method_id));
+        return it == st.method_names.end() ? std::string{} : it->second;
+    } catch (...) { return {}; }
+}
+
+uintptr_t impl_new_opaque_handle(bool iterator = false) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const uintptr_t h = st.next_handle++;
+        if (iterator) st.iterator_positions.emplace(h, 0);
+        return h;
+    } catch (...) { return kJniOpaqueObject; }
+}
+
+uint8_t impl_iterator_has_next(void* object) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.iterator_positions.find(reinterpret_cast<uintptr_t>(object));
+        if (it == st.iterator_positions.end()) return 0;
+        return static_cast<uint8_t>(it->second++ == 0);
+    } catch (...) { return 0; }
 }
 
 void* impl_get_field_id() noexcept {
@@ -329,7 +363,7 @@ NA_SYSV_ABI int32_t vm_get_env(void*, void** p_env, int32_t version) noexcept {
 template <size_t Slot>
 NA_SYSV_ABI intptr_t jni_unimplemented_slot(void*, ...) noexcept {
     if (std::getenv("NA_TRACE_NATIVE")) {
-        std::fprintf(stderr, "[na-native] unimplemented JNIEnv callsite=%p\n",
+        std::fprintf(stderr, "[na-native] unimplemented JNIEnv slot=%zu callsite=%p\n", Slot,
                      __builtin_return_address(0));
     }
     return 0;
@@ -361,8 +395,8 @@ NA_SYSV_ABI void* jni_exception_occurred(void*) noexcept { return nullptr; }
 NA_SYSV_ABI void jni_exception_describe(void*) noexcept {}
 NA_SYSV_ABI void jni_exception_clear(void*) noexcept {}
 
-NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char*, const char*) noexcept {
-    return impl_get_method_id();
+NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char* name, const char*) noexcept {
+    return impl_get_method_id(name);
 }
 NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char*, const char*) noexcept {
     return impl_get_field_id();
@@ -378,6 +412,56 @@ NA_SYSV_ABI const char* jni_get_string_utf_chars(void*, void* jstr, uint8_t* is_
     return impl_get_string_utf_chars(jstr);
 }
 NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcept {}
+
+// Unity queries Android objects through JNI while rendering. The host runtime
+// keeps opaque non-null Java handles so native code can complete those queries;
+// actual app state remains in the Dalvik bridge.
+NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
+    const auto name = impl_method_name(method);
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
+}
+NA_SYSV_ABI void* jni_static_object_method(void*, void*, void* method, ...) noexcept {
+    return reinterpret_cast<void*>(impl_new_opaque_handle(impl_method_name(method) == "iterator"));
+}
+NA_SYSV_ABI void* jni_get_object_class(void*, void*) noexcept {
+    return reinterpret_cast<void*>(kJniOpaqueObject + 1);
+}
+NA_SYSV_ABI void* jni_get_object_field(void*, void*, void*) noexcept {
+    return reinterpret_cast<void*>(kJniOpaqueObject);
+}
+NA_SYSV_ABI void* jni_new_object(void*, void*, void*, ...) noexcept {
+    return reinterpret_cast<void*>(kJniOpaqueObject + 3);
+}
+NA_SYSV_ABI uint8_t jni_is_instance_of(void*, void* obj, void*) noexcept {
+    return static_cast<uint8_t>(obj != nullptr);
+}
+NA_SYSV_ABI void jni_void_method(void*, void*, void*, ...) noexcept {}
+NA_SYSV_ABI uint8_t jni_boolean_method(void*, void* object, void* method, ...) noexcept {
+    const auto name = impl_method_name(method);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] boolean %s\n", name.c_str());
+    if (name == "isFinishing" || name == "isDestroyed" || name == "isChangingConfigurations"
+        || name == "isInMultiWindowMode" || name == "isInPictureInPictureMode"
+        || name == "initializeGoogleAr" || name == "containsKey" || name == "getBoolean"
+        || name == "post" || name == "postDelayed") return 0;
+    if (name == "hasWindowFocus" || name == "isShown" || name == "isAttachedToWindow") return 1;
+    if (name == "hasNext") return impl_iterator_has_next(object);
+    return 0;
+}
+NA_SYSV_ABI int32_t jni_int_method(void*, void*, void* method, ...) noexcept {
+    const auto name = impl_method_name(method);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] int %s\n", name.c_str());
+    if (name == "getWidth" || name == "getHeight") return 820;
+    return 0;
+}
+NA_SYSV_ABI void* jni_new_object_array(void*, int32_t, void*, void*) noexcept {
+    return reinterpret_cast<void*>(kJniOpaqueObject + 2);
+}
+NA_SYSV_ABI void* jni_get_object_array_element(void*, void*, int32_t) noexcept {
+    return reinterpret_cast<void*>(kJniOpaqueObject);
+}
+NA_SYSV_ABI void jni_set_object_array_element(void*, void*, int32_t, void*) noexcept {}
 
 NA_SYSV_ABI int32_t jni_register_natives(void*, void* clazz, const void* methods, int32_t n_methods) noexcept {
     return impl_register_natives(clazz, methods, n_methods);
@@ -429,9 +513,9 @@ void init_tables() {
     g_vm_vtable[6] = reinterpret_cast<void*>(&vm_get_env);
     g_vm_vtable[7] = reinterpret_cast<void*>(&vm_attach);
 
-    for (size_t i = 0; i < std::size(g_env_vtable); ++i) {
-        g_env_vtable[i] = reinterpret_cast<void*>(&jni_unimplemented_slot<0>);
-    }
+    [&]<size_t... I>(std::index_sequence<I...>) {
+        ((g_env_vtable[I] = reinterpret_cast<void*>(&jni_unimplemented_slot<I>)), ...);
+    }(std::make_index_sequence<std::size(g_env_vtable)>{});
     g_env_vtable[4] = reinterpret_cast<void*>(&jni_get_version);
     g_env_vtable[6] = reinterpret_cast<void*>(&jni_find_class);
     g_env_vtable[15] = reinterpret_cast<void*>(&jni_exception_occurred);
@@ -444,6 +528,38 @@ void init_tables() {
     g_env_vtable[23] = reinterpret_cast<void*>(&jni_delete_local_ref);
     g_env_vtable[25] = reinterpret_cast<void*>(&jni_new_local_ref);
     g_env_vtable[33] = reinterpret_cast<void*>(&jni_get_method_id);
+    g_env_vtable[31] = reinterpret_cast<void*>(&jni_get_object_class);
+    g_env_vtable[28] = reinterpret_cast<void*>(&jni_new_object);
+    g_env_vtable[29] = reinterpret_cast<void*>(&jni_new_object);
+    g_env_vtable[30] = reinterpret_cast<void*>(&jni_new_object);
+    g_env_vtable[32] = reinterpret_cast<void*>(&jni_is_instance_of);
+    g_env_vtable[34] = reinterpret_cast<void*>(&jni_object_method);
+    g_env_vtable[35] = reinterpret_cast<void*>(&jni_object_method);
+    g_env_vtable[36] = reinterpret_cast<void*>(&jni_object_method);
+    g_env_vtable[37] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[38] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[39] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[49] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[50] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[51] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[61] = reinterpret_cast<void*>(&jni_void_method);
+    g_env_vtable[62] = reinterpret_cast<void*>(&jni_void_method);
+    g_env_vtable[63] = reinterpret_cast<void*>(&jni_void_method);
+    g_env_vtable[114] = reinterpret_cast<void*>(&jni_static_object_method);
+    g_env_vtable[115] = reinterpret_cast<void*>(&jni_static_object_method);
+    g_env_vtable[116] = reinterpret_cast<void*>(&jni_static_object_method);
+    g_env_vtable[117] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[118] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[119] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[129] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[130] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[131] = reinterpret_cast<void*>(&jni_int_method);
+    g_env_vtable[150] = reinterpret_cast<void*>(&jni_get_object_field);
+    g_env_vtable[95] = reinterpret_cast<void*>(&jni_get_object_field);
+    g_env_vtable[145] = reinterpret_cast<void*>(&jni_get_object_field);
+    g_env_vtable[172] = reinterpret_cast<void*>(&jni_new_object_array);
+    g_env_vtable[173] = reinterpret_cast<void*>(&jni_get_object_array_element);
+    g_env_vtable[174] = reinterpret_cast<void*>(&jni_set_object_array_element);
     g_env_vtable[94] = reinterpret_cast<void*>(&jni_get_field_id);
     g_env_vtable[113] = reinterpret_cast<void*>(&jni_get_method_id);
     g_env_vtable[144] = reinterpret_cast<void*>(&jni_get_field_id);
@@ -518,6 +634,24 @@ NA_FORCE_ALIGN int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver,
     const auto fn = reinterpret_cast<JniVariadicFn>(fn_addr);
     void* jni_receiver = reinterpret_cast<void*>(receiver);
     void* env = get_jni_env();
+#if defined(__i386__)
+    // JNI primitive/object arguments on 32-bit Android occupy 32-bit ABI slots
+    // (jlong is the sole 64-bit exception). Passing uint64_t varargs here shifts
+    // every argument after the first and, for Unity, loses the Surface jobject.
+    const auto* a = reinterpret_cast<const uint32_t*>(args);
+    switch (count) {
+    case 0: return fn(env, jni_receiver);
+    case 1: return fn(env, jni_receiver, a[0]);
+    case 2: return fn(env, jni_receiver, a[0], a[2]);
+    case 3: return fn(env, jni_receiver, a[0], a[2], a[4]);
+    case 4: return fn(env, jni_receiver, a[0], a[2], a[4], a[6]);
+    case 5: return fn(env, jni_receiver, a[0], a[2], a[4], a[6], a[8]);
+    case 6: return fn(env, jni_receiver, a[0], a[2], a[4], a[6], a[8], a[10]);
+    case 7: return fn(env, jni_receiver, a[0], a[2], a[4], a[6], a[8], a[10], a[12]);
+    case 8: return fn(env, jni_receiver, a[0], a[2], a[4], a[6], a[8], a[10], a[12], a[14]);
+    default: return 0;
+    }
+#else
     switch (count) {
     case 0: return fn(env, jni_receiver);
     case 1: return fn(env, jni_receiver, args[0]);
@@ -530,6 +664,7 @@ NA_FORCE_ALIGN int64_t invoke_java_i64_args(uint64_t fn_addr, uint64_t receiver,
     case 8: return fn(env, jni_receiver, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
     default: return 0;
     }
+#endif
 }
 
 void register_primitive_array(uint64_t handle, void* data, size_t count, size_t element_size) noexcept {

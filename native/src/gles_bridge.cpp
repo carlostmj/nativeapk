@@ -418,6 +418,9 @@ NA_SYSV_ABI uint32_t shim_egl_swap_buffers(void*, void*) {
 }
 NA_SYSV_ABI void* shim_egl_get_proc_address(const char* name) {
 #if defined(_WIN32)
+    if (name) {
+        if (void* shim = na::gles::resolve_gles_symbol(name)) return shim;
+    }
     return name ? reinterpret_cast<void*>(wglGetProcAddress(name)) : nullptr;
 #else
     (void)name;

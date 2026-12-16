@@ -266,6 +266,14 @@ NA_SYSV_ABI void shim_cxa_guard_release(uint64_t*) {}
 
 NA_SYSV_ABI int32_t shim_native_window_width(void*) { return 820; }
 NA_SYSV_ABI int32_t shim_native_window_height(void*) { return 540; }
+struct NativeWindowHandle { uint32_t magic = 0x4e41574e; };
+NativeWindowHandle g_native_window;
+NA_SYSV_ABI void* shim_native_window_from_surface(void*, void*) {
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-native] ANativeWindow_fromSurface -> %p\n", static_cast<void*>(&g_native_window));
+    return &g_native_window;
+}
+NA_SYSV_ABI void shim_native_window_acquire(void*) {}
 NA_SYSV_ABI int32_t shim_native_window_set_geom(void*, int32_t, int32_t, int32_t) { return 0; }
 NA_SYSV_ABI void shim_native_window_release(void*) {}
 
@@ -373,6 +381,8 @@ const SymbolEntry kBuiltinSymbols[] = {
 
     SYM_ENTRY("ANativeWindow_getWidth", &shim_native_window_width, GraphicsStub),
     SYM_ENTRY("ANativeWindow_getHeight", &shim_native_window_height, GraphicsStub),
+    SYM_ENTRY("ANativeWindow_fromSurface", &shim_native_window_from_surface, GraphicsStub),
+    SYM_ENTRY("ANativeWindow_acquire", &shim_native_window_acquire, GraphicsStub),
     SYM_ENTRY("ANativeWindow_setBuffersGeometry", &shim_native_window_set_geom, GraphicsStub),
     SYM_ENTRY("ANativeWindow_release", &shim_native_window_release, GraphicsStub),
     SYM_ENTRY("ALooper_prepare", &shim_looper_prepare, Threading),

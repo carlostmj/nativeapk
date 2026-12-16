@@ -469,6 +469,21 @@ pub fn show_app_window(
                         }
                     }
                 }
+                gl_begin_frame(client.right - client.left, client.bottom - client.top);
+                if let Err(error) = sess.step_unity_native_resume() {
+                    if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                        eprintln!("[na-lifecycle] Unity nativeResume: {error}");
+                    }
+                }
+                match sess.step_unity_native_render() {
+                    Ok(true) => app_drives_gl = true,
+                    Ok(false) => {}
+                    Err(error) if std::env::var_os("NA_TRACE_NATIVE").is_some() => {
+                        eprintln!("[na-render] Unity nativeRender: {error}");
+                    }
+                    Err(_) => {}
+                }
+                gl_end_frame();
                 if sess.has_gl_renderer() {
                     gl_begin_frame(client.right - client.left, client.bottom - client.top);
                     let _ = sess.step_gl_surface_created(
@@ -494,7 +509,14 @@ pub fn show_app_window(
                 if app_drives_gl {
                     if let Some(ref mut sess) = session {
                         gl_begin_frame(w, h);
-                        if sess.step_gl_draw_frame().is_err() {
+                        let frame = if sess.has_gl_renderer() {
+                            sess.step_gl_draw_frame().map(|_| ())
+                        } else {
+                            sess.step_unity_native_render().and_then(|handled| {
+                                if handled { Ok(()) } else { Err("Unity nativeRender não encontrado".into()) }
+                            })
+                        };
+                        if frame.is_err() {
                             app_drives_gl = false;
                             gl_render_frame(w, h, phase);
                         } else {

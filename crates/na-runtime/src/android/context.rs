@@ -1,5 +1,6 @@
 use na_dex::DalvikValue;
 use na_dex::HostCallOutcome;
+use std::collections::BTreeMap;
 
 /// Classes de contexto, manifesto, janela e gráficos do Android Framework.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub enum ContextClass {
     SharedPreferences,
     SharedPreferencesEditor,
     Handler,
+    Message,
     Looper,
     InstallSourceInfo,
     EglContext,
@@ -75,6 +77,7 @@ impl ContextClass {
             "Landroid/content/SharedPreferences;" => Self::SharedPreferences,
             "Landroid/content/SharedPreferences$Editor;" => Self::SharedPreferencesEditor,
             "Landroid/os/Handler;" => Self::Handler,
+            "Landroid/os/Message;" => Self::Message,
             "Landroid/os/Looper;" => Self::Looper,
             "Landroid/content/pm/InstallSourceInfo;" => Self::InstallSourceInfo,
             "Ljavax/microedition/khronos/egl/EGLContext;" => Self::EglContext,
@@ -113,6 +116,9 @@ pub struct ContextState {
     pub gl_draw_calls: u32,
     pub gl_call_names: Vec<String>,
     pub started_intents: Vec<String>,
+    next_message_id: u32,
+    message_callbacks: BTreeMap<u32, DalvikValue>,
+    pub pending_runnables: Vec<DalvikValue>,
 }
 
 impl ContextState {
@@ -223,7 +229,41 @@ impl ContextState {
                 "apply" => HostCallOutcome::Handled(DalvikValue::Void),
                 _ => obj("Landroid/content/SharedPreferences$Editor;", 2007),
             },
-            ContextClass::Handler => HostCallOutcome::Handled(DalvikValue::Int(1)),
+            ContextClass::Handler => match method_name {
+                "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+                "obtainMessage" => {
+                    let id = self.alloc_message_id();
+                    HostCallOutcome::Handled(DalvikValue::Object {
+                        id,
+                        class_name: "Landroid/os/Message;".into(),
+                    })
+                }
+                _ => HostCallOutcome::Handled(DalvikValue::Int(1)),
+            },
+            ContextClass::Message => match method_name {
+                "obtain" => {
+                    let id = self.alloc_message_id();
+                    if let Some(callback) = args.iter().find(|value| matches!(value,
+                        DalvikValue::Object { class_name, .. } if class_name.contains("Runnable") || class_name.contains("UnityPlayer$18")
+                    )) {
+                        self.message_callbacks.insert(id, callback.clone());
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Object {
+                        id,
+                        class_name: "Landroid/os/Message;".into(),
+                    })
+                }
+                "sendToTarget" => {
+                    if let Some(DalvikValue::Object { id, .. }) = args.first() {
+                        if let Some(callback) = self.message_callbacks.remove(id) {
+                            self.pending_runnables.push(callback);
+                        }
+                    }
+                    HostCallOutcome::Handled(DalvikValue::Void)
+                }
+                "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
             ContextClass::Looper => match method_name {
                 "getMainLooper" | "myLooper" => obj("Landroid/os/Looper;", 2008),
                 _ => HostCallOutcome::Handled(DalvikValue::Void),
@@ -239,6 +279,15 @@ impl ContextState {
             ContextClass::Gl10 | ContextClass::Gles20 => self.handle_gl_es(method_name, args),
             ContextClass::Unknown => HostCallOutcome::Unhandled,
         }
+    }
+
+    fn alloc_message_id(&mut self) -> u32 {
+        if self.next_message_id == 0 {
+            self.next_message_id = 0x4000_0000;
+        }
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        id
     }
 
     fn handle_context(&mut self, method_name: &str) -> HostCallOutcome {
