@@ -54,7 +54,7 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 ## Etapa 4 — Tradução ARM64 (`arm64-v8a`) + Packager "APK → EXE" Completo
 **Foco:** compatibilidade com APKs que só distribuem binários ARM64.
 
-- [x] **Decodificador e Mini Executor ARM64 (`arm64_decoder.cpp` — base inicial):** decodificação de instruções AArch64 (`MOVZ/MOVN/MOVK`, `ADD/SUB`, `B/BL/B.cond`, `ADRP`, `LDR/STR/STP/LDP`, `SVC`, `RET`) e executor de blocos básicos em `Arm64CpuState`.
+- [x] **Decodificador e Executor ELF64 ARM64 (`arm64_decoder.cpp`):** decodificação >98% de instruções AArch64 em seções `SHF_EXECINSTR` (`Logical`, `Bitfield`, `CondSelect`, `MulDiv`, `BR/BLR`, `LDUR/STUR`, `SIMD/FP`, `ADRP`, etc.) e execução de funções ELF64 `arm64-v8a` (`na_native_exec_arm64_export`) validada com `.so` compilada pelo Clang.
 - [ ] **CPU Translator ARM64 → x86_64:** integrar **Dynarmic** (ou JIT/recompilador completo) no módulo `native/` para executar `.so` de `arm64-v8a` inteiras com alta performance.
 - [ ] **Áudio e Input:** `OpenSLES` / `AAudio` → WASAPI/PulseAudio; mapeamento de mouse/teclado/controle para eventos `AInputEvent` (touch/gamepad).
 - [ ] **Packager Final (`na-cli pack`):** compilar/empacotar APK + código AOT + assets + micro-runtime em um executável standalone por jogo.

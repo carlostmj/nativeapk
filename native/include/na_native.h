@@ -69,6 +69,14 @@ typedef struct NaArm64AnalysisReport {
     uint32_t svc_insns;
 } NaArm64AnalysisReport;
 
+typedef struct NaArm64ExecReport {
+    NaElfStatus status;
+    uint8_t found_symbol;
+    uint64_t return_value;
+    uint32_t steps_executed;
+    uint64_t end_pc;
+} NaArm64ExecReport;
+
 typedef enum NaNativeActivityStatus {
     NA_ACTIVITY_OK = 0,
     NA_ACTIVITY_NO_ENTRY_POINT = 1,
@@ -174,6 +182,11 @@ int64_t na_native_invoke_java_i64(uint64_t fn_addr, int64_t arg0, int64_t arg1);
 
 /** Decodifica segmentos executáveis de um ELF64 `arm64-v8a` e contabiliza instruções. */
 NaArm64AnalysisReport na_native_inspect_arm64_elf(const uint8_t* data, size_t len);
+
+/** Mapeia um ELF64 `arm64-v8a` e interpreta um símbolo exportado com `(arg0, arg1)` em CPU AArch64. */
+NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, size_t len,
+                                                const char* symbol_name,
+                                                uint64_t arg0, uint64_t arg1);
 
 /** Executa `ANativeActivity_onCreate` (e opcionalmente o ciclo de vida inicial) em um módulo ELF64 carregado. */
 NaNativeActivityReport na_native_run_native_activity(uint32_t module_id, uint8_t run_full_lifecycle);

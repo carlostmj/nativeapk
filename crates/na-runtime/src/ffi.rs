@@ -259,6 +259,15 @@ struct NaArm64AnalysisReportRaw {
     svc_insns: u32,
 }
 
+#[repr(C)]
+struct NaArm64ExecReportRaw {
+    status: u32,
+    found_symbol: u8,
+    return_value: u64,
+    steps_executed: u32,
+    end_pc: u64,
+}
+
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
@@ -275,6 +284,13 @@ extern "C" {
     fn na_native_asset_count() -> u32;
     fn na_native_invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64;
     fn na_native_inspect_arm64_elf(data: *const u8, len: usize) -> NaArm64AnalysisReportRaw;
+    fn na_native_exec_arm64_export(
+        data: *const u8,
+        len: usize,
+        symbol_name: *const c_char,
+        arg0: u64,
+        arg1: u64,
+    ) -> NaArm64ExecReportRaw;
     fn na_native_run_native_activity(
         module_id: u32,
         run_full_lifecycle: u8,
@@ -401,6 +417,15 @@ pub struct Arm64AnalysisReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arm64ExecReport {
+    pub status: ElfStatus,
+    pub found_symbol: bool,
+    pub return_value: u64,
+    pub steps_executed: u32,
+    pub end_pc: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeActivityReport {
     pub status: NativeActivityStatus,
     pub has_on_create: bool,
@@ -510,6 +535,33 @@ pub fn inspect_arm64_elf_bytes(bytes: &[u8]) -> Arm64AnalysisReport {
         adrp_insns: raw.adrp_insns,
         load_store_insns: raw.load_store_insns,
         svc_insns: raw.svc_insns,
+    }
+}
+
+pub fn exec_arm64_export(
+    bytes: &[u8],
+    symbol_name: &str,
+    arg0: u64,
+    arg1: u64,
+) -> Arm64ExecReport {
+    let Ok(c_sym) = CString::new(symbol_name) else {
+        return Arm64ExecReport {
+            status: ElfStatus::InvalidBounds,
+            found_symbol: false,
+            return_value: 0,
+            steps_executed: 0,
+            end_pc: 0,
+        };
+    };
+    let raw = unsafe {
+        na_native_exec_arm64_export(bytes.as_ptr(), bytes.len(), c_sym.as_ptr(), arg0, arg1)
+    };
+    Arm64ExecReport {
+        status: ElfStatus::from_raw(raw.status),
+        found_symbol: raw.found_symbol != 0,
+        return_value: raw.return_value,
+        steps_executed: raw.steps_executed,
+        end_pc: raw.end_pc,
     }
 }
 

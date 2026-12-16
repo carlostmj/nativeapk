@@ -12,19 +12,25 @@ enum class Arm64InsnKind : uint32_t {
     Branch = 2,
     BranchLink = 3,
     BranchCond = 4,
-    Adrp = 5,
-    Movz = 6,
-    Movn = 7,
-    Movk = 8,
-    AddImm = 9,
-    SubImm = 10,
-    AddReg = 11,
-    SubReg = 12,
-    LoadStoreImm = 13,
-    LoadStorePair = 14,
-    Svc = 15,
-    SimdOrFp = 16,
-    Unknown = 17,
+    BranchReg = 5,
+    Adrp = 6,
+    Movz = 7,
+    Movn = 8,
+    Movk = 9,
+    AddImm = 10,
+    SubImm = 11,
+    AddReg = 12,
+    SubReg = 13,
+    LogicalReg = 14,
+    LogicalImm = 15,
+    Bitfield = 16,
+    CondSelect = 17,
+    MulDiv = 18,
+    LoadStoreImm = 19,
+    LoadStorePair = 20,
+    Svc = 21,
+    SimdOrFp = 22,
+    Unknown = 23,
 };
 
 enum class Arm64Cond : uint8_t {
@@ -38,6 +44,44 @@ enum class PairAddrMode : uint8_t {
     PreIndex = 3,
 };
 
+enum class LogicalOp : uint8_t {
+    And = 0,
+    Orr = 1,
+    Eor = 2,
+    Ands = 3,
+};
+
+enum class ShiftKind : uint8_t {
+    Lsl = 0,
+    Lsr = 1,
+    Asr = 2,
+    Ror = 3,
+};
+
+enum class BitfieldKind : uint8_t {
+    Sbfm = 0,
+    Bfm = 1,
+    Ubfm = 2,
+};
+
+enum class CondSelectKind : uint8_t {
+    Csel = 0,
+    Csinc = 1,
+    Csinv = 2,
+    Csneg = 3,
+};
+
+enum class MulDivOp : uint8_t {
+    Madd = 0,
+    Msub = 1,
+    Udiv = 2,
+    Sdiv = 3,
+    Lslv = 4,
+    Lsrv = 5,
+    Asrv = 6,
+    Rorv = 7,
+};
+
 struct DecodedInsn {
     Arm64InsnKind kind = Arm64InsnKind::Unknown;
     uint32_t raw = 0;
@@ -45,15 +89,27 @@ struct DecodedInsn {
     uint8_t rt2 = 0;
     uint8_t rn = 0;
     uint8_t rm = 0;
+    uint8_t ra = 0;
     uint8_t shift = 0;
+    uint8_t imms = 0;
+    uint8_t immr = 0;
     Arm64Cond cond = Arm64Cond::Al;
     PairAddrMode pair_mode = PairAddrMode::SignedOffset;
+    LogicalOp logical_op = LogicalOp::And;
+    ShiftKind shift_kind = ShiftKind::Lsl;
+    BitfieldKind bitfield_kind = BitfieldKind::Ubfm;
+    CondSelectKind csel_kind = CondSelectKind::Csel;
+    MulDivOp muldiv_op = MulDivOp::Madd;
     bool is_64bit = true;
     bool set_flags = false;
+    bool invert_rm = false;
     bool is_load = false;
+    bool is_link = false;
     bool is_cbnz = false;
     bool is_cbz_variant = false;
+    uint8_t mem_bytes = 8;
     int64_t imm = 0;
+    uint64_t uimm = 0;
 };
 
 struct Arm64CodeStats {
@@ -75,6 +131,7 @@ struct Arm64CpuState {
     bool flag_z = false;
     bool flag_c = false;
     bool flag_v = false;
+    uint32_t steps_executed = 0;
 };
 
 DecodedInsn decode_insn(uint32_t word) noexcept;

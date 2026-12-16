@@ -37,8 +37,13 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
 
         if analyze_arm64 && abi == AndroidAbi::Arm64V8a && insp.status == ElfStatus::Ok {
             let a64 = inspect_arm64_elf_bytes(&bytes);
+            let pct = if a64.total_insns > 0 {
+                (a64.known_insns as f64 / a64.total_insns as f64) * 100.0
+            } else {
+                0.0
+            };
             println!(
-                "      [ARM64 Decode] status={} | insns={} | known={} | branches={} | bl={} | ret={} | adrp={} | ld/st={} | svc={}",
+                "      [ARM64 Decode] status={} | insns={} | known={} ({pct:.1}%) | branches={} | bl={} | ret={} | adrp={} | ld/st={} | svc={}",
                 a64.status,
                 a64.total_insns,
                 a64.known_insns,

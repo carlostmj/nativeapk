@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use na_runtime::{
-    clear_native_assets, inspect_elf_bytes, load_elf_x86_64_bytes, register_native_asset,
-    run_native_activity, ElfArch, ElfStatus, NativeActivityStatus,
+    clear_native_assets, exec_arm64_export, inspect_arm64_elf_bytes, inspect_elf_bytes,
+    load_elf_x86_64_bytes, register_native_asset, run_native_activity, ElfArch, ElfStatus,
+    NativeActivityStatus,
 };
 
 fn find_clang() -> Option<PathBuf> {
@@ -171,4 +172,66 @@ void ANativeActivity_onCreate(ANativeActivity* activity, void* savedState, size_
         act.instance_ptr, 1123,
         "esperava 100 (AAsset) + 20 (resume) + 3 (GLES windowCreated) + 1000 (windowDestroyed)"
     );
+}
+
+#[test]
+fn loads_and_executes_real_clang_arm64_elf64_function() {
+    let Some(clang) = find_clang() else {
+        eprintln!("clang não encontrado; pulando compilação dinâmica de ELF64 ARM64.");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join("nativeapk_arm64_it");
+    std::fs::create_dir_all(&tmp_dir).expect("criar dir temporário arm64");
+    let c_path = tmp_dir.join("test_arm64.c");
+    let so_path = tmp_dir.join("libtestarm64.so");
+
+    let c_src = r#"
+__attribute__((visibility("default")))
+unsigned long na_arm64_compute(unsigned long a, unsigned long b) {
+    unsigned long acc = (a * 3UL) + (b ^ 0x5UL);
+    for (unsigned long i = 1; i <= 5; ++i) {
+        acc += (i & 1UL) ? (i * 2UL) : i;
+    }
+    return acc;
+}
+"#;
+    std::fs::write(&c_path, c_src).expect("escrever fonte C arm64");
+
+    let status = Command::new(&clang)
+        .args([
+            "--target=aarch64-linux-android24",
+            "-fuse-ld=lld",
+            "-shared",
+            "-nostdlib",
+            "-fPIC",
+            "-O2",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&so_path)
+        .status()
+        .expect("executar clang para gerar .so Android arm64-v8a");
+    assert!(status.success(), "clang falhou ao compilar libtestarm64.so");
+
+    let bytes = std::fs::read(&so_path).expect("ler libtestarm64.so");
+    let insp = inspect_elf_bytes(&bytes);
+    assert_eq!(insp.status, ElfStatus::Ok);
+    assert_eq!(insp.arch, ElfArch::Aarch64);
+
+    let a64 = inspect_arm64_elf_bytes(&bytes);
+    assert_eq!(a64.status, ElfStatus::Ok);
+    assert!(a64.total_insns > 0);
+    assert_eq!(
+        a64.known_insns, a64.total_insns,
+        "esperava 100% das instruções AArch64 decodificadas ({}/{})",
+        a64.known_insns, a64.total_insns
+    );
+
+    // a=10 -> 30; b=7 -> 7^5=2; acc=32; loop i=1..5: +2 +2 +6 +4 +10 = +24 -> 56
+    let exec = exec_arm64_export(&bytes, "na_arm64_compute", 10, 7);
+    assert_eq!(exec.status, ElfStatus::Ok);
+    assert!(exec.found_symbol);
+    assert!(exec.steps_executed > 0);
+    assert_eq!(exec.return_value, 56);
 }
