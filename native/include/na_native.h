@@ -43,6 +43,20 @@ typedef enum NaElfArch {
     NA_ELF_ARCH_ARM = 4,
 } NaElfArch;
 
+typedef enum NaGraphicsBackend {
+    NA_GFX_NONE = 0,
+    NA_GFX_WIN32_WGL = 1,
+    NA_GFX_LINUX_GLX_EGL = 2,
+} NaGraphicsBackend;
+
+typedef struct NaGpuProbeReport {
+    NaGraphicsBackend backend;
+    uint8_t context_created;
+    const char* vendor;
+    const char* renderer;
+    const char* version;
+} NaGpuProbeReport;
+
 typedef struct NaNativeInfo {
     uint32_t abi_version;
     NaHostOs host_os;
@@ -103,6 +117,9 @@ NaJniCallReport na_native_call_jni_onload(uint32_t module_id);
 
 /** Exercita os exports `BufferUtils` de `libgdx.so` sobre a ponte `JNIEnv`. */
 uint64_t na_native_smoke_test_libgdx(uint32_t module_id, int32_t size_bytes);
+
+/** Testa criação de contexto OpenGL/GLES hardware no host. */
+NaGpuProbeReport na_native_probe_gpu(void);
 
 #ifdef __cplusplus
 }

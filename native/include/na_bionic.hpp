@@ -13,6 +13,7 @@ enum class SymbolCategory {
     Threading,
     Math,
     CxxAbi,
+    GraphicsStub,
     FallbackStub,
 };
 

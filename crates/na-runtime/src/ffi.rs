@@ -1,6 +1,8 @@
 //! Ponte FFI tipada entre `na-runtime` (Rust) e `na_native` (C++20).
 
+use std::ffi::CStr;
 use std::fmt;
+use std::os::raw::c_char;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -160,6 +162,34 @@ impl fmt::Display for ElfArch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GraphicsBackend {
+    None = 0,
+    Win32Wgl = 1,
+    LinuxGlxEgl = 2,
+}
+
+impl GraphicsBackend {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::Win32Wgl,
+            2 => Self::LinuxGlxEgl,
+            _ => Self::None,
+        }
+    }
+}
+
+impl fmt::Display for GraphicsBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Win32Wgl => f.write_str("win32_wgl"),
+            Self::LinuxGlxEgl => f.write_str("linux_glx_egl"),
+        }
+    }
+}
+
 #[repr(C)]
 struct NaNativeInfoRaw {
     abi_version: u32,
@@ -207,12 +237,22 @@ struct NaJniCallReportRaw {
     direct_buffers_created: u32,
 }
 
+#[repr(C)]
+struct NaGpuProbeReportRaw {
+    backend: u32,
+    context_created: u8,
+    vendor: *const c_char,
+    renderer: *const c_char,
+    version: *const c_char,
+}
+
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
     fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
     fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
     fn na_native_smoke_test_libgdx(module_id: u32, size_bytes: i32) -> u64;
+    fn na_native_probe_gpu() -> NaGpuProbeReportRaw;
 }
 
 /// Metadados estruturados retornados pelo núcleo C++20 via C ABI.
@@ -261,6 +301,15 @@ pub struct JniCallReport {
     pub methods_resolved: u32,
     pub natives_registered: u32,
     pub direct_buffers_created: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuProbeReport {
+    pub backend: GraphicsBackend,
+    pub context_created: bool,
+    pub vendor: String,
+    pub renderer: String,
+    pub version: String,
 }
 
 /// Consulta o núcleo C++20 (`native/`) via FFI.
@@ -323,4 +372,25 @@ pub fn call_jni_onload(module_id: u32) -> JniCallReport {
 
 pub fn smoke_test_libgdx_buffer(module_id: u32, size_bytes: i32) -> u64 {
     unsafe { na_native_smoke_test_libgdx(module_id, size_bytes) }
+}
+
+pub fn probe_gpu_opengl() -> GpuProbeReport {
+    unsafe {
+        let raw = na_native_probe_gpu();
+        GpuProbeReport {
+            backend: GraphicsBackend::from_raw(raw.backend),
+            context_created: raw.context_created != 0,
+            vendor: cstr_to_string(raw.vendor),
+            renderer: cstr_to_string(raw.renderer),
+            version: cstr_to_string(raw.version),
+        }
+    }
+}
+
+unsafe fn cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        "unavailable".into()
+    } else {
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
 }

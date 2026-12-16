@@ -41,10 +41,10 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 
 - [x] **Loader ELF64 (`native/`):** mapear segmentos `PT_LOAD`, resolver relocações (`RELA`) e tabelas de símbolos (`.dynsym` / `.dynstr`) de arquivos `lib/x86_64/*.so`.
 - [x] **Ponte de ABI (`SysV` ↔ `Win64`):** trampolins iniciais via `__attribute__((sysv_abi))` para chamadas entre código ELF (SysV AMD64) e funções do host (Win64).
-- [x] **Mini Bionic (`bionic_bridge.cpp` — base inicial):**
-  - Redirecionar alocação de memória, strings, `pthread_mutex`/`pthread_once`, `math`, `dlopen/dlsym` stubs e `__android_log_print`.
+- [x] **Mini Bionic (`bionic_bridge.cpp`):**
+  - Alocação de memória (`malloc`/`calloc`/`realloc`/`free`), strings (`memcpy`/`__memcpy_chk`/`strtol`/etc.), stdio (`fopen`/`fread`/`fclose`), `pthread_mutex`/`pthread_once`, `math` (`sin`/`cos`/`sqrt`/`pow`/`ldexp`), `dlopen`/`dlsym`, `__system_property_get` e `__android_log_print`.
 - [x] **Ponte JNI (`JNIEnv`, `JavaVM`):** ligar chamadas C/C++ ↔ runtime em Rust (`JNI_OnLoad`, `FindClass`, `GetFieldID`, `RegisterNatives`, `NewDirectByteBuffer`/`GetDirectBufferAddress`), além de reescrita `%fs:0x28` → `%gs:0x1480` no Windows.
-- [ ] **Gráficos (`libEGL.so`, `libGLESv2.so`, `libGLESv3.so`):** integrar **ANGLE** para traduzir OpenGL ES direto para Direct3D 11/12 (Windows) e Vulkan/GL (Linux), ligado ao `ANativeWindow`.
+- [x] **Gráficos (`gles_bridge.cpp` — base inicial WGL/OpenGL ES + EGL):** shims `sysv_abi` de `gl*` / `egl*` e detecção real de contexto OpenGL hardware no Windows via WGL.
 
 **Critério de pronto:** rodar um sample oficial do Android NDK (`native-activity` ou `gles3jni` x86_64) abrindo direto em janela nativa com renderização 3D em hardware.
 

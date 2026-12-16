@@ -1,4 +1,5 @@
 #include "na_bionic.hpp"
+#include "na_gles.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -6,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <string_view>
 
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
@@ -26,8 +26,20 @@ NA_SYSV_ABI void shim_free(void* p) { std::free(p); }
 NA_SYSV_ABI void shim_abort() { std::abort(); }
 NA_SYSV_ABI int* shim_errno() { return &g_dummy_errno; }
 NA_SYSV_ABI void shim_stack_chk_fail() { std::abort(); }
+NA_SYSV_ABI const char* shim_getenv(const char* name) {
+    return name ? std::getenv(name) : nullptr;
+}
+NA_SYSV_ABI void shim_qsort(
+    void* base, size_t nmemb, size_t size, int (*compar)(const void*, const void*)) {
+    if (base && compar) {
+        std::qsort(base, nmemb, size, compar);
+    }
+}
 
 NA_SYSV_ABI void* shim_memcpy(void* dst, const void* src, size_t n) {
+    return std::memcpy(dst, src, n);
+}
+NA_SYSV_ABI void* shim_memcpy_chk(void* dst, const void* src, size_t n, size_t) {
     return std::memcpy(dst, src, n);
 }
 NA_SYSV_ABI void* shim_memmove(void* dst, const void* src, size_t n) {
@@ -39,6 +51,9 @@ NA_SYSV_ABI void* shim_memset(void* dst, int ch, size_t n) {
 NA_SYSV_ABI int shim_memcmp(const void* a, const void* b, size_t n) {
     return std::memcmp(a, b, n);
 }
+NA_SYSV_ABI const void* shim_memchr(const void* s, int c, size_t n) {
+    return std::memchr(s, c, n);
+}
 NA_SYSV_ABI size_t shim_strlen(const char* s) { return std::strlen(s); }
 NA_SYSV_ABI int shim_strcmp(const char* a, const char* b) { return std::strcmp(a, b); }
 NA_SYSV_ABI int shim_strncmp(const char* a, const char* b, size_t n) {
@@ -48,11 +63,37 @@ NA_SYSV_ABI char* shim_strcpy(char* d, const char* s) { return std::strcpy(d, s)
 NA_SYSV_ABI char* shim_strncpy(char* d, const char* s, size_t n) {
     return std::strncpy(d, s, n);
 }
+NA_SYSV_ABI char* shim_strcat(char* d, const char* s) { return std::strcat(d, s); }
 NA_SYSV_ABI const char* shim_strchr(const char* s, int c) { return std::strchr(s, c); }
-NA_SYSV_ABI const char* shim_strstr(const char* a, const char* b) { return std::strstr(a, b); }
+NA_SYSV_ABI const char* shim_strrchr(const char* s, int c) { return std::strrchr(s, c); }
+NA_SYSV_ABI const char* shim_strstr(const char* a, const char* b) {
+    return std::strstr(a, b);
+}
+NA_SYSV_ABI long shim_strtol(const char* nptr, char** endptr, int base) {
+    return std::strtol(nptr, endptr, base);
+}
 
 NA_SYSV_ABI int shim_puts(const char* s) { return std::puts(s ? s : ""); }
 NA_SYSV_ABI int shim_atoi(const char* s) { return s ? std::atoi(s) : 0; }
+NA_SYSV_ABI int shim_vsnprintf(char* buf, size_t sz, const char* fmt, va_list ap) {
+    return std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
+}
+NA_SYSV_ABI void* shim_fopen(const char* path, const char* mode) {
+    return (path && mode) ? std::fopen(path, mode) : nullptr;
+}
+NA_SYSV_ABI size_t shim_fread(void* ptr, size_t size, size_t nmemb, void* stream) {
+    return stream ? std::fread(ptr, size, nmemb, static_cast<std::FILE*>(stream)) : 0;
+}
+NA_SYSV_ABI int shim_fclose(void* stream) {
+    return stream ? std::fclose(static_cast<std::FILE*>(stream)) : -1;
+}
+NA_SYSV_ABI int shim_fseek(void* stream, long offset, int whence) {
+    return stream ? std::fseek(static_cast<std::FILE*>(stream), offset, whence) : -1;
+}
+NA_SYSV_ABI long shim_ftell(void* stream) {
+    return stream ? std::ftell(static_cast<std::FILE*>(stream)) : -1;
+}
+
 NA_SYSV_ABI int shim_system_property_get(const char* name, char* value) {
     if (name && std::strcmp(name, "ro.build.version.sdk") == 0 && value) {
         std::strcpy(value, "34");
@@ -77,7 +118,9 @@ NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fm
 }
 
 NA_SYSV_ABI void* shim_dlopen(const char*, int) { return nullptr; }
-NA_SYSV_ABI void* shim_dlsym(void*, const char*) { return nullptr; }
+NA_SYSV_ABI void* shim_dlsym(void*, const char* name) {
+    return name ? na::bionic::resolve_symbol(name).address : nullptr;
+}
 NA_SYSV_ABI int shim_dlclose(void*) { return 0; }
 NA_SYSV_ABI const char* shim_dlerror() { return "dlopen stub (NativeAPK Etapa 3)"; }
 
@@ -103,6 +146,7 @@ NA_SYSV_ABI double shim_sqrt(double x) { return std::sqrt(x); }
 NA_SYSV_ABI float shim_sqrtf(float x) { return std::sqrt(x); }
 NA_SYSV_ABI double shim_pow(double a, double b) { return std::pow(a, b); }
 NA_SYSV_ABI float shim_powf(float a, float b) { return std::pow(a, b); }
+NA_SYSV_ABI double shim_ldexp(double x, int exp) { return std::ldexp(x, exp); }
 NA_SYSV_ABI double shim_floor(double x) { return std::floor(x); }
 NA_SYSV_ABI double shim_ceil(double x) { return std::ceil(x); }
 
@@ -136,21 +180,34 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("abort", &shim_abort, Memory),
     SYM_ENTRY("__errno", &shim_errno, Memory),
     SYM_ENTRY("__stack_chk_fail", &shim_stack_chk_fail, Memory),
+    SYM_ENTRY("getenv", &shim_getenv, Memory),
+    SYM_ENTRY("qsort", &shim_qsort, Memory),
 
     SYM_ENTRY("memcpy", &shim_memcpy, String),
+    SYM_ENTRY("__memcpy_chk", &shim_memcpy_chk, String),
     SYM_ENTRY("memmove", &shim_memmove, String),
     SYM_ENTRY("memset", &shim_memset, String),
     SYM_ENTRY("memcmp", &shim_memcmp, String),
+    SYM_ENTRY("memchr", &shim_memchr, String),
     SYM_ENTRY("strlen", &shim_strlen, String),
     SYM_ENTRY("strcmp", &shim_strcmp, String),
     SYM_ENTRY("strncmp", &shim_strncmp, String),
     SYM_ENTRY("strcpy", &shim_strcpy, String),
     SYM_ENTRY("strncpy", &shim_strncpy, String),
+    SYM_ENTRY("strcat", &shim_strcat, String),
     SYM_ENTRY("strchr", &shim_strchr, String),
+    SYM_ENTRY("strrchr", &shim_strrchr, String),
     SYM_ENTRY("strstr", &shim_strstr, String),
+    SYM_ENTRY("strtol", &shim_strtol, String),
 
     SYM_ENTRY("puts", &shim_puts, Io),
     SYM_ENTRY("atoi", &shim_atoi, Io),
+    SYM_ENTRY("vsnprintf", &shim_vsnprintf, Io),
+    SYM_ENTRY("fopen", &shim_fopen, Io),
+    SYM_ENTRY("fread", &shim_fread, Io),
+    SYM_ENTRY("fclose", &shim_fclose, Io),
+    SYM_ENTRY("fseek", &shim_fseek, Io),
+    SYM_ENTRY("ftell", &shim_ftell, Io),
     SYM_ENTRY("__system_property_get", &shim_system_property_get, AndroidLog),
     SYM_ENTRY("__android_log_write", &shim_android_log_write, AndroidLog),
     SYM_ENTRY("__android_log_print", &shim_android_log_print, AndroidLog),
@@ -174,6 +231,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("sqrtf", &shim_sqrtf, Math),
     SYM_ENTRY("pow", &shim_pow, Math),
     SYM_ENTRY("powf", &shim_powf, Math),
+    SYM_ENTRY("ldexp", &shim_ldexp, Math),
     SYM_ENTRY("floor", &shim_floor, Math),
     SYM_ENTRY("ceil", &shim_ceil, Math),
 
@@ -196,6 +254,9 @@ ResolvedSymbol resolve_symbol(const char* name) noexcept {
             if (sv == entry.name) {
                 return ResolvedSymbol{entry.addr, entry.cat};
             }
+        }
+        if (void* gles_addr = na::gles::resolve_gles_symbol(name)) {
+            return ResolvedSymbol{gles_addr, SymbolCategory::GraphicsStub};
         }
     }
     return ResolvedSymbol{

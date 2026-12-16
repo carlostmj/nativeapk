@@ -82,9 +82,14 @@ int main() {
     assert(loaded.mapped_base != 0);
     assert(loaded.mapped_size >= 4096);
 
+    const NaGpuProbeReport gpu = na_native_probe_gpu();
+    assert(gpu.vendor != nullptr);
+    assert(gpu.renderer != nullptr);
+
     std::cout << "[na_native_selftest] ABI v" << info.abi_version
               << " | OS=" << os_name(info.host_os)
               << " | ARCH=" << arch_name(info.host_arch)
-              << " | ELF mapped @ 0x" << std::hex << loaded.mapped_base << std::dec << '\n';
+              << " | ELF mapped @ 0x" << std::hex << loaded.mapped_base << std::dec
+              << " | GPU=" << gpu.renderer << " (" << gpu.version << ")\n";
     return 0;
 }

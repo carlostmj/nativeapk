@@ -1,9 +1,10 @@
 use std::env;
 
-use na_runtime::query_native_core;
+use na_runtime::{probe_gpu_opengl, query_native_core};
 
 pub fn execute() {
     let native = query_native_core();
+    let gpu = probe_gpu_opengl();
     println!("=== NativeAPK System Check ===");
     println!("OS alvo: {}", env::consts::OS);
     println!("Arch alvo: {}", env::consts::ARCH);
@@ -19,5 +20,9 @@ pub fn execute() {
         native.elf_loader_state,
         native.graphics_bridge_state,
         native.arm64_translator_state
+    );
+    println!(
+        "GPU / OpenGL Bridge: backend={} | context={} | vendor={} | renderer={} | version={}",
+        gpu.backend, gpu.context_created, gpu.vendor, gpu.renderer, gpu.version
     );
 }

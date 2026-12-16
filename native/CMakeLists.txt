@@ -9,6 +9,7 @@ add_library(na_native STATIC
     src/platform_detect.cpp
     src/bionic_bridge.cpp
     src/jni_bridge.cpp
+    src/gles_bridge.cpp
     src/elf_loader.cpp
     src/na_native.cpp
 )
@@ -17,6 +18,10 @@ target_include_directories(na_native
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+if(WIN32)
+    target_link_libraries(na_native PUBLIC opengl32 gdi32 user32)
+endif()
 
 if(MSVC)
     target_compile_options(na_native PRIVATE /W4)
