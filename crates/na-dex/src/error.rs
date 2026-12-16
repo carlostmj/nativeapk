@@ -4,6 +4,12 @@ use std::fmt;
 pub enum DexError {
     TooShort,
     InvalidMagic,
+    OutOfBounds(&'static str),
+    InvalidUleb128,
+    UnsupportedOpcode(u8),
+    ClassNotFound(String),
+    MethodNotFound(String),
+    ExecutionError(String),
 }
 
 impl fmt::Display for DexError {
@@ -11,6 +17,12 @@ impl fmt::Display for DexError {
         match self {
             Self::TooShort => write!(f, "arquivo DEX menor que o cabeçalho mínimo (112 bytes)"),
             Self::InvalidMagic => write!(f, "assinatura mágica DEX inválida (esperado dex\\n...\\0)"),
+            Self::OutOfBounds(ctx) => write!(f, "leitura fora dos limites do DEX em: {ctx}"),
+            Self::InvalidUleb128 => write!(f, "codificação ULEB128/SLEB128 inválida"),
+            Self::UnsupportedOpcode(op) => write!(f, "opcode Dalvik não suportado: 0x{op:02x}"),
+            Self::ClassNotFound(c) => write!(f, "classe DEX não encontrada: {c}"),
+            Self::MethodNotFound(m) => write!(f, "método DEX não encontrado: {m}"),
+            Self::ExecutionError(msg) => write!(f, "erro na VM Dalvik: {msg}"),
         }
     }
 }

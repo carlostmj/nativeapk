@@ -147,6 +147,33 @@ fn inspect_apk_reader<R: Read + Seek>(reader: R, file_size: u64) -> Result<ApkMe
     })
 }
 
+/// Extrai os blobs brutos `classes*.dex` ordenados de um arquivo `.apk`.
+pub fn read_apk_dex_blobs(path: impl AsRef<Path>) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    let file = File::open(path)?;
+    read_apk_dex_blobs_reader(file)
+}
+
+/// Extrai os blobs brutos `classes*.dex` de um `.apk` em memória.
+pub fn read_apk_dex_blobs_from_bytes(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    read_apk_dex_blobs_reader(Cursor::new(bytes))
+}
+
+fn read_apk_dex_blobs_reader<R: Read + Seek>(reader: R) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
+    let mut archive = ZipArchive::new(reader)?;
+    let mut out = Vec::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        let name = entry.name().to_string();
+        if is_top_level_dex(&name) {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf)?;
+            out.push((name, buf));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 fn is_top_level_dex(name: &str) -> bool {
     !name.contains('/') && name.starts_with("classes") && name.ends_with(".dex")
 }

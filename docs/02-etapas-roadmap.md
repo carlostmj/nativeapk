@@ -24,12 +24,12 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
 ## Etapa 2 — Leitor DEX + Mini VM Dalvik + UI Básica
 **Foco:** executar apps Android simples (Java/Kotlin sem NDK).
 
-- [ ] **Parser DEX (`na-dex`):** validar cabeçalho (`dex\n035\0`), ler `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids` e `class_defs`.
-- [ ] **Interpretador Dalvik v0:** executar opcodes básicos (`const/*`, `move*`, `invoke-*`, `return*`, `if-*`, `iget/iput`, aritmética).
-- [ ] **Stubs iniciais do Android Framework (`na-runtime`):**
-  - `android.util.Log` (redirecionado para o console do PC)
-  - `android.app.Activity` (`onCreate`, `onResume`, `setContentView`)
-  - `android.widget.TextView` / `android.graphics.Canvas` básico desenhando em janela nativa (SDL3 / winit).
+- [x] **Parser DEX (`na-dex`):** validar cabeçalho (`dex\n035\0`..`041`), ler `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`, `class_data` e `code_item`.
+- [x] **Interpretador Dalvik v0:** decodificar e executar opcodes essenciais (`const*`, `move*`, `invoke-*`, `invoke-range`, `return*`, `if-*`, `iget/iput`, `sget/sput`, `aget/aput`, `new-instance/array`, `monitor-*`, aritmética inteira).
+- [x] **Stubs iniciais do Android Framework (`na-runtime`):**
+  - `android.util.Log` (redirecionado para o console e resumo da janela)
+  - `android.app.Activity` / `AppCompatActivity` (`<init>`, `onCreate`, `setContentView`)
+  - `android.widget.TextView` (`<init>`, `setText`) exibido na janela nativa Win32 do `na-stub`
 - [ ] **Compilação AOT experimental:** traduzir métodos DEX simples para código nativo via Cranelift.
 
 **Critério de pronto:** rodar um APK "Hello World" real compilado no Android Studio, exibindo logs no terminal e texto/desenho 2D numa janela nativa no Windows.

@@ -8,6 +8,10 @@ pub enum CliCommand {
     Inspect {
         apk_path: PathBuf,
     },
+    Dex {
+        apk_path: PathBuf,
+        run_vm: bool,
+    },
     Pack {
         apk_path: PathBuf,
         output: Option<PathBuf>,
@@ -29,6 +33,7 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 apk_path: PathBuf::from(apk),
             })
         }
+        Some("dex") => parse_dex_args(&args[1..]),
         Some("run") => {
             let apk = args
                 .get(1)
@@ -40,6 +45,17 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         Some("pack") => parse_pack_args(&args[1..]),
         Some(other) => Err(format!("comando desconhecido: `{other}` (use `na-cli help`)")),
     }
+}
+
+fn parse_dex_args(args: &[String]) -> Result<CliCommand, String> {
+    let apk = args
+        .first()
+        .ok_or_else(|| "informe o arquivo .apk: na-cli dex <arquivo.apk> [--vm]".to_string())?;
+    let run_vm = args[1..].iter().any(|a| a == "--vm");
+    Ok(CliCommand::Dex {
+        apk_path: PathBuf::from(apk),
+        run_vm,
+    })
 }
 
 fn parse_pack_args(args: &[String]) -> Result<CliCommand, String> {
@@ -75,6 +91,7 @@ pub fn print_usage() {
     println!("Uso:");
     println!("  na-cli info                           Status dos subsistemas (Rust + C++20 FFI)");
     println!("  na-cli inspect <arquivo.apk>          Inspeciona manifesto, ABIs, DEX e libs do APK");
+    println!("  na-cli dex <arquivo.apk> [--vm]       Analisa classes*.dex e (opcional) roda MainActivity na VM");
     println!("  na-cli pack <arquivo.apk> [-o <out>]  Converte o APK em executável standalone");
     println!("  na-cli run <arquivo.apk>              Abre o APK diretamente via stub nativo");
 }

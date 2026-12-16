@@ -7,4 +7,6 @@ description = "Executável stub nativo do NativeAPK (abre janela nativa para APK
 
 [dependencies]
 na-apk.workspace = true
+na-dex.workspace = true
 na-packager.workspace = true
+na-runtime.workspace = true

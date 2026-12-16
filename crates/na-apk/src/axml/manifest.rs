@@ -99,13 +99,16 @@ fn resolve_activity_name(package_name: &str, raw: &str) -> String {
 
 fn collect_activities(app: &AxmlElement, package_name: &str, info: &mut ManifestInfo) {
     for child in &app.children {
-        if matches!(
-            ManifestTag::from_name(&child.name),
-            ManifestTag::Activity | ManifestTag::ActivityAlias
-        ) {
-            let raw_name = child
-                .attr_str("name")
-                .or_else(|| child.attr_str("targetActivity"));
+        let tag = ManifestTag::from_name(&child.name);
+        if matches!(tag, ManifestTag::Activity | ManifestTag::ActivityAlias) {
+            let raw_name = match tag {
+                ManifestTag::ActivityAlias => child
+                    .attr_str("targetActivity")
+                    .or_else(|| child.attr_str("name")),
+                _ => child
+                    .attr_str("name")
+                    .or_else(|| child.attr_str("targetActivity")),
+            };
             if let Some(raw) = raw_name {
                 let resolved = resolve_activity_name(package_name, raw);
                 info.activities.push(resolved.clone());

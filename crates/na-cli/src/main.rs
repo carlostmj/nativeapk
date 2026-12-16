@@ -19,6 +19,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         CliCommand::Inspect { apk_path } => commands::inspect::execute(&apk_path),
+        CliCommand::Dex { apk_path, run_vm } => commands::dex::execute(&apk_path, run_vm),
         CliCommand::Pack { apk_path, output } => {
             commands::pack::execute(&apk_path, output.as_deref())
         }

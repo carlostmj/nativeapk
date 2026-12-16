@@ -195,7 +195,12 @@ pub fn attach_parent_console() {
     }
 }
 
-pub fn show_app_window(manifest: &StubManifest) -> Result<(), String> {
+pub struct WindowData {
+    pub manifest: StubManifest,
+    pub vm_summary: String,
+}
+
+pub fn show_app_window(manifest: &StubManifest, vm_summary: &str) -> Result<(), String> {
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("NativeAPKStubWindow");
@@ -222,7 +227,10 @@ pub fn show_app_window(manifest: &StubManifest) -> Result<(), String> {
         }
 
         let title = to_wide(&format!("{} — NativeAPK", manifest.app_name));
-        let manifest_ptr = Box::into_raw(Box::new(manifest.clone()));
+        let data_ptr = Box::into_raw(Box::new(WindowData {
+            manifest: manifest.clone(),
+            vm_summary: vm_summary.to_string(),
+        }));
 
         let hwnd = CreateWindowExW(
             0,
@@ -231,16 +239,16 @@ pub fn show_app_window(manifest: &StubManifest) -> Result<(), String> {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            780,
-            480,
+            820,
+            540,
             null_mut(),
             null_mut(),
             hinstance,
-            manifest_ptr.cast(),
+            data_ptr.cast(),
         );
 
         if hwnd.is_null() {
-            drop(Box::from_raw(manifest_ptr));
+            drop(Box::from_raw(data_ptr));
             DeleteObject(bg_brush);
             return Err("falha ao criar janela Win32".into());
         }
@@ -277,7 +285,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PAINT => paint_window(hwnd),
         WM_DESTROY => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StubManifest;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowData;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
@@ -311,7 +319,7 @@ unsafe fn paint_window(hwnd: HWND) -> LRESULT {
 
     SetBkMode(hdc, TRANSPARENT);
 
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StubManifest;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
     if !ptr.is_null() {
         draw_manifest_card(hdc, &*ptr, &card_rect);
     }
@@ -320,7 +328,8 @@ unsafe fn paint_window(hwnd: HWND) -> LRESULT {
     0
 }
 
-unsafe fn draw_manifest_card(hdc: HDC, m: &StubManifest, card_rect: &RECT) {
+unsafe fn draw_manifest_card(hdc: HDC, data: &WindowData, card_rect: &RECT) {
+    let m = &data.manifest;
     let font_face = to_wide("Segoe UI");
     let title_font = CreateFontW(
         30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
@@ -360,11 +369,10 @@ unsafe fn draw_manifest_card(hdc: HDC, m: &StubManifest, card_rect: &RECT) {
     let details = format!(
         "MainActivity: {}\n\
          ABIs Nativas: {}\n\
-         DEX carregados: {}   |   Assets: {}   |   APK: {} bytes\n\n\
-         Status do Motor: Etapa 1 (Stub Executivo Nativo).\n\
-         Próximas etapas: VM Dalvik (Etapa 2), Loader ELF + ANGLE/OpenGL ES (Etapa 3) e ARM64 (Etapa 4).\n\n\
+         DEX: {}   |   Assets: {}   |   APK: {} bytes\n\n\
+         {}\n\n\
          Pressione ESC ou feche a janela para sair.",
-        m.main_activity, m.abis, m.dex_count, m.asset_count, m.apk_size
+        m.main_activity, m.abis, m.dex_count, m.asset_count, m.apk_size, data.vm_summary
     );
     let mut body_rc = RECT {
         left: 56,

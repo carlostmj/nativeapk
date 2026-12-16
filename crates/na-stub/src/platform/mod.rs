@@ -6,14 +6,14 @@ pub mod linux;
 
 use na_packager::StubManifest;
 
-pub fn present_manifest(manifest: &StubManifest) -> Result<(), String> {
+pub fn present_app(manifest: &StubManifest, vm_summary: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        win32::show_app_window(manifest)
+        win32::show_app_window(manifest, vm_summary)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        linux::show_app_summary(manifest)
+        linux::show_app_summary(manifest, vm_summary)
     }
 }
 

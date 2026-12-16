@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "Camada de compatibilidade Android (stubs de Framework, JNI bridge, Bionic e gráficos)."
 
+[dependencies]
+na-dex.workspace = true
+
 [build-dependencies]
 cc = "1"
