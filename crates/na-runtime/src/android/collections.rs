@@ -652,6 +652,7 @@ fn handle_io_writer(method_name: &str, _args: &[DalvikValue]) -> HostCallOutcome
 
 fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
     let s = args.first().map(DalvikValue::as_display).unwrap_or_default();
+    let utf16: Vec<u16> = s.encode_utf16().collect();
     match method_name {
         "equals" => {
             let rhs = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
@@ -673,7 +674,7 @@ fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
             let p = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
             HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.ends_with(&p))))
         }
-        "length" => HostCallOutcome::Handled(DalvikValue::Int(s.len() as i32)),
+        "length" => HostCallOutcome::Handled(DalvikValue::Int(utf16.len() as i32)),
         "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.is_empty()))),
         "trim" => HostCallOutcome::Handled(DalvikValue::String(s.trim().to_string())),
         "concat" => {
@@ -687,13 +688,39 @@ fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         }
         "charAt" => {
             let idx = args.get(1).map(DalvikValue::as_int).unwrap_or(-1);
-            let ch = if idx >= 0 {
-                s.chars().nth(idx as usize).map(|c| c as i32).unwrap_or(0)
-            } else {
-                0
-            };
-            HostCallOutcome::Handled(DalvikValue::Int(ch))
+            let ch = usize::try_from(idx)
+                .ok()
+                .and_then(|i| utf16.get(i).copied())
+                .unwrap_or(0);
+            HostCallOutcome::Handled(DalvikValue::Int(ch as i32))
         }
+        "substring" => {
+            let start = args.get(1).map(DalvikValue::as_int).unwrap_or(0).max(0) as usize;
+            let end = args
+                .get(2)
+                .map(DalvikValue::as_int)
+                .unwrap_or(utf16.len() as i32)
+                .max(start as i32) as usize;
+            let start = start.min(utf16.len());
+            let end = end.min(utf16.len()).max(start);
+            HostCallOutcome::Handled(DalvikValue::String(String::from_utf16_lossy(
+                &utf16[start..end],
+            )))
+        }
+        "compareTo" => {
+            let other = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            let other_utf16: Vec<u16> = other.encode_utf16().collect();
+            let order = utf16.iter().zip(&other_utf16).find_map(|(a, b)| (a != b).then_some(*a as i32 - *b as i32));
+            let result = order.unwrap_or(utf16.len() as i32 - other_utf16.len() as i32);
+            HostCallOutcome::Handled(DalvikValue::Int(result))
+        }
+        "hashCode" => {
+            let hash = utf16.iter().fold(0i32, |acc, unit| {
+                acc.wrapping_mul(31).wrapping_add(*unit as i32)
+            });
+            HostCallOutcome::Handled(DalvikValue::Int(hash))
+        }
+        "toString" => HostCallOutcome::Handled(DalvikValue::String(s)),
         "valueOf" => HostCallOutcome::Handled(DalvikValue::String(s)),
         _ => HostCallOutcome::Unhandled,
     }
