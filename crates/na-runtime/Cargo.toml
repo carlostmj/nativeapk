@@ -7,6 +7,7 @@ description = "Camada de compatibilidade Android (stubs de Framework, JNI bridge
 
 [dependencies]
 na-dex.workspace = true
+png = "0.17"
 
 [build-dependencies]
 cc = "1"

@@ -581,6 +581,11 @@ impl DalvikVm {
             return Ok(DalvikValue::Void);
         };
         let mut sig = dex.method_display(method_idx as u32);
+        if (method_meta.name == "k" || (method_meta.class_type == "Lz;" && method_meta.name == "<init>"))
+            && std::env::var_os("NA_TRACE_CALLS").is_some()
+        {
+            eprintln!("[na-call] {kind:?} {} args={call_args:?}", dex.method_display(method_idx as u32));
+        }
         if method_meta.name == "<init>" || method_meta.name == "getProperty" {
             if let Some(a1) = call_args.get(1).or_else(|| call_args.first()) {
                 sig.push_str(&format!(" [arg={}]", a1.as_display()));
@@ -598,6 +603,48 @@ impl DalvikVm {
             .protos
             .get(method_meta.proto_idx as usize)
             .map(|p| (p.return_type.as_str(), p.params.as_slice()));
+
+        // A platform AssetFileHandle can have an abstract list() in its base
+        // type and an Android implementation that needs an AssetManager. For
+        // a classpath root handle without one, the safe result is an empty list.
+        if method_meta.name == "k"
+            && expected_sig.is_some_and(|(ret, _)| ret.starts_with("["))
+            && method_def_has_no_code(dex, method_idx)
+        {
+            if let Some(DalvikValue::Object { id, class_name }) = call_args.first() {
+                if has_null_android_asset_manager(dex_pool, class_name, *id, &self.instance_fields) {
+                    let value = self.alloc_object(expected_sig.unwrap().0.to_string());
+                    if let DalvikValue::Object { id, .. } = &value {
+                        self.arrays.insert(*id, Vec::new());
+                    }
+                    return Ok(value);
+                }
+            }
+        }
+
+        // DEX shims sometimes subclass platform streams and reimplement
+        // toByteArray() by reading Android's private buffer fields. Those
+        // fields live in the host stub, so route the operation through it.
+        if method_meta.name == "toByteArray" {
+            if let Some(DalvikValue::Object { class_name, .. }) = call_args.first() {
+                let mut current = Some(class_name.as_str());
+                while let Some(class) = current {
+                    if class == "Ljava/io/ByteArrayOutputStream;" {
+                        if let HostCallOutcome::Handled(value) = bridge.on_invoke_with_arrays(
+                            InvokeKind::Virtual,
+                            "Ljava/io/ByteArrayOutputStream;",
+                            "toByteArray",
+                            call_args,
+                            &mut self.arrays,
+                        ) {
+                            return Ok(value);
+                        }
+                        break;
+                    }
+                    current = self.class_superclasses.get(class).and_then(Option::as_deref);
+                }
+            }
+        }
 
         // 1. Tenta resolver método em todos os classes*.dex carregados (multi-DEX):
         //    - Para Virtual/Interface, prioriza a classe concreta do receptor (dispatch polimórfico real).
@@ -714,10 +761,63 @@ impl DalvikVm {
                 if !trace.unhandled_calls.contains(&sig) && trace.unhandled_calls.len() < 64 {
                     trace.unhandled_calls.push(sig);
                 }
-                Ok(DalvikValue::Void)
+                let return_type = dex
+                    .protos
+                    .get(method_meta.proto_idx as usize)
+                    .map(|proto| proto.return_type.as_str())
+                    .unwrap_or("V");
+                if return_type.starts_with('[') {
+                    let value = self.alloc_object(return_type.to_string());
+                    if let DalvikValue::Object { id, .. } = &value {
+                        self.arrays.insert(*id, Vec::new());
+                    }
+                    Ok(value)
+                } else {
+                    Ok(default_value_for_type(return_type))
+                }
             }
         }
     }
+}
+
+fn default_value_for_type(descriptor: &str) -> DalvikValue {
+    match descriptor {
+        "V" => DalvikValue::Void,
+        "J" => DalvikValue::Long(0),
+        "F" => DalvikValue::Float(0.0),
+        "D" => DalvikValue::Long(0),
+        "Z" | "B" | "C" | "S" | "I" => DalvikValue::Int(0),
+        _ => DalvikValue::Null,
+    }
+}
+
+fn method_def_has_no_code(dex: &DexFile, method_idx: u16) -> bool {
+    dex.classes.iter().find_map(|class| {
+        dex.parse_class_data(class).ok().and_then(|data| {
+            data.direct_methods.into_iter().chain(data.virtual_methods)
+                .find(|method| method.method_idx == method_idx as u32)
+                .map(|method| method.code.is_none())
+        })
+    }).unwrap_or(false)
+}
+
+fn has_null_android_asset_manager(
+    dex_pool: &[DexFile],
+    class_name: &str,
+    object_id: u32,
+    fields: &BTreeMap<(u32, String), DalvikValue>,
+) -> bool {
+    for dex in dex_pool {
+        let Some(class) = dex.find_class(class_name) else { continue };
+        let Ok(data) = dex.parse_class_data(class) else { continue };
+        for encoded in data.instance_fields {
+            let Some(field) = dex.fields.get(encoded.field_idx as usize) else { continue };
+            if field.field_type != "Landroid/content/res/AssetManager;" { continue; }
+            let value = fields.get(&(object_id, field_key(dex, encoded.field_idx as u16)));
+            return value.is_none_or(|value| matches!(value, DalvikValue::Null | DalvikValue::Int(0)));
+        }
+    }
+    false
 }
 
 fn is_instance_of_value(

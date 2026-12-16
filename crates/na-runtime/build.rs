@@ -19,7 +19,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/include/na_input_audio.hpp");
     println!("cargo:rerun-if-changed=../../native/include/na_arm64.hpp");
 
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++20")
         .include("../../native/include")
@@ -32,8 +33,12 @@ fn main() {
         .file("../../native/src/input_audio_bridge.cpp")
         .file("../../native/src/arm64_decoder.cpp")
         .file("../../native/src/elf_loader.cpp")
-        .file("../../native/src/na_native.cpp")
-        .compile("na_native");
+        .file("../../native/src/na_native.cpp");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        build.cpp_link_stdlib_static(true);
+    }
+    build.compile("na_native");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-lib=opengl32");

@@ -149,6 +149,32 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
                 class_name: "[Ljava/lang/String;".into(),
             });
         }
+        if class_desc == "Lcom/badlogic/gdx/graphics/g2d/Gdx2DPixmap;" {
+            if let HostCallOutcome::Handled(value) = self
+                .jdk
+                .handle_gdx_pixmap_with_arrays(method_name, args, arrays)
+            {
+                return HostCallOutcome::Handled(value);
+            }
+        }
+        if class_desc == "Lcom/badlogic/gdx/utils/BufferUtils;"
+            && method_name == "newDisposableByteBuffer"
+        {
+            let size = args.first().map(DalvikValue::as_int).unwrap_or(1).max(1) as usize;
+            return HostCallOutcome::Handled(self.jdk.allocate_direct_byte_buffer(size));
+        }
+        if class_desc.starts_with("Lcom/badlogic/gdx/graphics/g2d/freetype/FreeType")
+            && method_name == "newMemoryFace"
+        {
+            return HostCallOutcome::Handled(DalvikValue::Long(self.jdk.allocate_native_handle()));
+        }
+        if class_desc.starts_with("Lcom/badlogic/gdx/graphics/g2d/freetype/FreeType") {
+            match method_name {
+                "setPixelSizes" => return HostCallOutcome::Handled(DalvikValue::Int(1)),
+                "getFaceFlags" => return HostCallOutcome::Handled(DalvikValue::Int(1)),
+                _ => {}
+            }
+        }
         if let Some((mod_id, addr, sym, ret)) = self
             .framework
             .try_resolve_native_jni(
