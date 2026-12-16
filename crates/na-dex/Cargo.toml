@@ -1,0 +1,8 @@
+[package]
+name = "na-dex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Leitor de bytecode Dalvik (.dex), resolvedor de classes/métodos e futuro backend AOT/JIT."
+
+[dependencies]

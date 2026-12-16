@@ -1,0 +1,58 @@
+# 02 — Etapas e Roadmap de Desenvolvimento
+
+Este roadmap foi desenhado para entregar progresso visível em **todas as fases**, testando APKs reais desde o início sem tentar resolver tudo de uma vez.
+
+---
+
+## Etapa 1 — APK Inspector & Empacotador Stub (MVP Inicial)
+**Foco:** entender e manipular o `.apk` de ponta a ponta.
+
+- [ ] **Leitor de APK (`na-apk`):** abrir `.apk` como arquivo ZIP e listar entradas (`AndroidManifest.xml`, `classes*.dex`, `lib/*`, `res/*`).
+- [ ] **Decodificador AXML:** ler `AndroidManifest.xml` binário e extrair:
+  - `package` (ex: `com.exemplo.jogo`)
+  - `versionName` e `versionCode`
+  - `MainActivity` (`android.intent.action.MAIN` + `LAUNCHER`)
+  - Permissões e ícone principal
+- [ ] **Detector de ABIs:** identificar se o APK tem `x86_64`, `arm64-v8a`, `armeabi-v7a` ou se é puramente Dalvik/Java.
+- [ ] **CLI `na-cli inspect <apk>`:** exibir relatório completo do APK no terminal.
+- [ ] **Packager v0 (`na-packager`):** gerar uma pasta de saída/stub executável (`Jogo.exe` no Windows / binário no Linux) contendo o runtime mínimo + APK embutido ou referenciado, abrindo uma janela nativa com o título e ícone do app.
+
+**Critério de pronto:** passar qualquer `.apk` real no `na-cli inspect` e gerar um stub `.exe` que abre janela nativa com o nome do app extraído do manifesto.
+
+---
+
+## Etapa 2 — Leitor DEX + Mini VM Dalvik + UI Básica
+**Foco:** executar apps Android simples (Java/Kotlin sem NDK).
+
+- [ ] **Parser DEX (`na-dex`):** validar cabeçalho (`dex\n035\0`), ler `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids` e `class_defs`.
+- [ ] **Interpretador Dalvik v0:** executar opcodes básicos (`const/*`, `move*`, `invoke-*`, `return*`, `if-*`, `iget/iput`, aritmética).
+- [ ] **Stubs iniciais do Android Framework (`na-runtime`):**
+  - `android.util.Log` (redirecionado para o console do PC)
+  - `android.app.Activity` (`onCreate`, `onResume`, `setContentView`)
+  - `android.widget.TextView` / `android.graphics.Canvas` básico desenhando em janela nativa (SDL3 / winit).
+- [ ] **Compilação AOT experimental:** traduzir métodos DEX simples para código nativo via Cranelift.
+
+**Critério de pronto:** rodar um APK "Hello World" real compilado no Android Studio, exibindo logs no terminal e texto/desenho 2D numa janela nativa no Windows.
+
+---
+
+## Etapa 3 — Loader ELF (`.so`) + Bionic Mínima + OpenGL ES
+**Foco:** rodar jogos/demos C++ (NDK) compilados para `x86_64`.
+
+- [ ] **Loader ELF64 (`native/`):** mapear segmentos `PT_LOAD`, resolver relocações (`RELA`) e tabelas de símbolos (`.dynsym` / `.dynstr`) de arquivos `lib/x86_64/*.so`.
+- [ ] **Ponte de ABI (`SysV` ↔ `Win64`):** trampolins no Windows para chamadas entre código ELF (SysV AMD64) e funções do host (Win64).
+- [ ] **Mini Bionic (`libc.so`, `libm.so`, `liblog.so`, `libz.so`, `libdl.so`):**
+  - Redirecionar alocação de memória, strings, arquivos, `pthread` e `__android_log_print`.
+- [ ] **Ponte JNI (`JNIEnv`, `JavaVM`):** ligar chamadas C/C++ ↔ runtime DEX em Rust.
+- [ ] **Gráficos (`libEGL.so`, `libGLESv2.so`, `libGLESv3.so`):** integrar **ANGLE** para traduzir OpenGL ES direto para Direct3D 11/12 (Windows) e Vulkan/GL (Linux), ligado ao `ANativeWindow`.
+
+**Critério de pronto:** rodar um sample oficial do Android NDK (`native-activity` ou `gles3jni` x86_64) abrindo direto em janela nativa com renderização 3D em hardware.
+
+---
+
+## Etapa 4 — Tradução ARM64 (`arm64-v8a`) + Packager "APK → EXE" Completo
+**Foco:** compatibilidade com APKs que só distribuem binários ARM64.
+
+- [ ] **CPU Translator ARM64 → x86_64:** integrar **Dynarmic** (ou backend equivalente) no módulo `native/` para executar `.so` de `arm64-v8a` com alta performance.
+- [ ] **Áudio e Input:** `OpenSLES` / `AAudio` → WASAPI/PulseAudio; mapeamento de mouse/teclado/controle para eventos `AInputEvent` (touch/gamepad).
+- [ ] **Packager Final (`na-cli pack`):** compilar/empacotar APK + código AOT + assets + micro-runtime em um executável standalone por jogo.

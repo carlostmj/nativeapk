@@ -1,0 +1,12 @@
+[package]
+name = "na-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI e ponto de entrada do NativeAPK para inspecionar, executar e empacotar APKs."
+
+[dependencies]
+na-apk.workspace = true
+na-dex.workspace = true
+na-runtime.workspace = true
+na-packager.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "na-packager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Empacotador APK -> executável/bundle nativo (Windows .exe / Linux ELF)."
+
+[dependencies]
+# Habilitado na Etapa 1 quando o empacotador ler o manifesto/metadados do APK:
+# na-apk.workspace = true

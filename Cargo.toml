@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/na-cli",
+    "crates/na-apk",
+    "crates/na-dex",
+    "crates/na-runtime",
+    "crates/na-packager",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+na-apk = { path = "crates/na-apk" }
+na-dex = { path = "crates/na-dex" }
+na-runtime = { path = "crates/na-runtime" }
+na-packager = { path = "crates/na-packager" }

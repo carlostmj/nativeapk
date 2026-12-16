@@ -1,0 +1,11 @@
+[package]
+name = "na-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camada de compatibilidade Android (stubs de Framework, JNI bridge, Bionic e gráficos)."
+
+[dependencies]
+# Habilitados nas Etapas 2/3 conforme o runtime integrar APK e DEX:
+# na-apk.workspace = true
+# na-dex.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "na-apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parser de pacotes APK (ZIP), decodificador AXML (AndroidManifest.xml) e extrator de ABIs/recursos."
+
+[dependencies]
