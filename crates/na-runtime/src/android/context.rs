@@ -63,7 +63,6 @@ impl ContextClass {
             | "Landroid/os/Vibrator;"
             | "Landroid/os/HandlerThread;"
             | "Landroid/media/SoundPool;"
-            | "Landroid/content/res/AssetFileDescriptor;"
             | "Landroid/telephony/PhoneStateListener;"
             | "Landroid/hardware/display/DisplayManager;"
             | "Landroid/window/OnBackInvokedDispatcher;" => Self::HardwareService,
@@ -143,9 +142,8 @@ impl ContextState {
                 "getAssets" => obj("Landroid/content/res/AssetManager;", 2006),
                 _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
             },
-            ContextClass::Configuration | ContextClass::AssetManager => {
-                HostCallOutcome::Handled(DalvikValue::Void)
-            }
+            ContextClass::Configuration => HostCallOutcome::Handled(DalvikValue::Void),
+            ContextClass::AssetManager => HostCallOutcome::Unhandled,
             ContextClass::GLSurfaceView => {
                 self.gl_surface_requested = true;
                 if method_name == "setRenderer" {

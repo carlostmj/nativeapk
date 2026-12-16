@@ -92,6 +92,9 @@ pub struct DalvikVm {
     arrays: BTreeMap<u32, Vec<DalvikValue>>,
     initialized_classes: BTreeSet<String>,
     constructor_targets: BTreeMap<u32, String>,
+    instance_of_cache: BTreeMap<(String, String), bool>,
+    class_superclasses: BTreeMap<String, Option<String>>,
+    dex_pool_key: Vec<usize>,
     pub max_steps: usize,
 }
 
@@ -104,6 +107,9 @@ impl Default for DalvikVm {
             arrays: BTreeMap::new(),
             initialized_classes: BTreeSet::new(),
             constructor_targets: BTreeMap::new(),
+            instance_of_cache: BTreeMap::new(),
+            class_superclasses: BTreeMap::new(),
+            dex_pool_key: Vec::new(),
             max_steps: 50_000,
         }
     }
@@ -144,6 +150,18 @@ impl DalvikVm {
         bridge: &mut dyn DalvikHostBridge,
         trace: &mut VmExecutionTrace,
     ) -> Result<DalvikValue, DexError> {
+        let pool_key: Vec<usize> = dex_pool.iter().map(|dex| dex as *const DexFile as usize).collect();
+        if pool_key != self.dex_pool_key {
+            self.class_superclasses.clear();
+            self.instance_of_cache.clear();
+            for dex in dex_pool {
+                for class in &dex.classes {
+                    self.class_superclasses
+                        .insert(class.class_name.clone(), class.superclass_name.clone());
+                }
+            }
+            self.dex_pool_key = pool_key;
+        }
         self.execute_method_depth(dex_pool, start_dex, method, args, bridge, trace, 0)
     }
 
@@ -190,6 +208,15 @@ impl DalvikVm {
                 )));
             }
             trace.instructions_executed += 1;
+            if trace.instructions_executed % 250_000 == 0
+                && std::env::var_os("NA_TRACE_VM").is_some()
+            {
+                eprintln!(
+                    "[na-vm] steps={} method={} pc={pc}",
+                    trace.instructions_executed,
+                    dex.method_display(method.method_idx as u32)
+                );
+            }
 
             let (instr, width) = decode_instruction(&code.insns, pc)?;
             let mut next_pc = pc + width;
@@ -236,9 +263,14 @@ impl DalvikVm {
                         regs[dst as usize] = DalvikValue::String(t);
                     }
                     DalvikInstruction::CheckCast { .. } => {}
-                    DalvikInstruction::InstanceOf { dst, obj, .. } => {
-                        let is_obj =
-                            !matches!(regs[obj as usize], DalvikValue::Null | DalvikValue::Void);
+                    DalvikInstruction::InstanceOf { dst, obj, type_idx } => {
+                        let target = dex.types.get(type_idx as usize).map(String::as_str).unwrap_or("");
+                        let is_obj = is_instance_of_value(
+                            &regs[obj as usize],
+                            target,
+                            &mut self.instance_of_cache,
+                            &self.class_superclasses,
+                        );
                         regs[dst as usize] = DalvikValue::Int(i32::from(is_obj));
                     }
                     DalvikInstruction::ArrayLength { dst, arr } => {
@@ -684,6 +716,58 @@ impl DalvikVm {
                 }
                 Ok(DalvikValue::Void)
             }
+        }
+    }
+}
+
+fn is_instance_of_value(
+    value: &DalvikValue,
+    target: &str,
+    cache: &mut BTreeMap<(String, String), bool>,
+    class_superclasses: &BTreeMap<String, Option<String>>,
+) -> bool {
+    match value {
+        DalvikValue::Null | DalvikValue::Void | DalvikValue::Int(_) | DalvikValue::Long(_) | DalvikValue::Float(_) => false,
+        DalvikValue::String(_) => matches!(
+            target,
+            "Ljava/lang/String;"
+                | "Ljava/lang/CharSequence;"
+                | "Ljava/lang/Comparable;"
+                | "Ljava/io/Serializable;"
+                | "Ljava/lang/Object;"
+        ),
+        DalvikValue::Object { class_name, .. } => {
+            let key = (class_name.clone(), target.to_string());
+            if let Some(is_match) = cache.get(&key) {
+                return *is_match;
+            }
+            if class_name == target {
+                cache.insert(key, true);
+                return true;
+            }
+            if class_name.starts_with('[') {
+                let is_match = matches!(
+                    target,
+                    "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+                );
+                cache.insert(key, is_match);
+                return is_match;
+            }
+            if target == "Ljava/lang/Object;" {
+                cache.insert(key, true);
+                return true;
+            }
+            let mut current = Some(class_name.as_str());
+            for _ in 0..32 {
+                let Some(name) = current else { break };
+                current = class_superclasses.get(name).and_then(Option::as_deref);
+                if current == Some(target) {
+                    cache.insert(key, true);
+                    return true;
+                }
+            }
+            cache.insert(key, false);
+            false
         }
     }
 }

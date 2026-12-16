@@ -76,9 +76,11 @@ fn execute_vm_pipeline(
     apk_bytes: &[u8],
 ) -> (String, bool, Option<DalvikSession>) {
     clear_native_assets();
+    let mut java_assets = BTreeMap::new();
     if let Ok(assets) = read_apk_assets_from_bytes(apk_bytes) {
         for (rel, data) in assets {
             register_native_asset(&rel, &data);
+            java_assets.insert(rel, data);
         }
     }
 
@@ -109,8 +111,11 @@ fn execute_vm_pipeline(
         version_name: manifest.version_name.clone(),
         version_code: 1,
     };
-    let (session, report) =
+    let (mut session, report) =
         start_dalvik_session(&dexes, &manifest.main_activity, native_libs, meta);
+    if let Some(active) = session.as_mut() {
+        active.set_java_assets(java_assets);
+    }
     let gl_req = report.gl_surface_requested;
     (format_vm_report(&report), gl_req, session)
 }

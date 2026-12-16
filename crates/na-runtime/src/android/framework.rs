@@ -209,6 +209,19 @@ impl FrameworkState {
                         ),
                     }
                 }
+                if std::env::var_os("NA_TRACE_JNI").is_some() {
+                    let arg_details: Vec<String> = dex_args
+                        .iter()
+                        .map(|arg| match arg {
+                            DalvikValue::Object { id, class_name } => {
+                                let len = arrays.as_deref().and_then(|map| map.get(id)).map(Vec::len);
+                                format!("{class_name}#{id}(len={len:?})")
+                            }
+                            other => other.as_display(),
+                        })
+                        .collect();
+                    eprintln!("[na-jni] {symbol} module={module_id} args={arg_details:?}");
+                }
                 let raw_ret = invoke_java_i64_args(addr, jni_receiver, &native_args);
                 for array in array_buffers {
                     match array {

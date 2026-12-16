@@ -164,6 +164,14 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
                 .push(format!("{sym} (mod#{mod_id} @ 0x{addr:x}) -> {}", ret.as_display()));
             return HostCallOutcome::Handled(ret);
         }
+        if let HostCallOutcome::Handled(value) = self.jdk.handle_invoke_with_arrays(
+            class_desc,
+            method_name,
+            args,
+            arrays,
+        ) {
+            return HostCallOutcome::Handled(value);
+        }
         self.on_invoke(kind, class_desc, method_name, args)
     }
 }
@@ -208,6 +216,10 @@ fn find_method_across_dexes(
 }
 
 impl DalvikSession {
+    pub fn set_java_assets(&mut self, assets: BTreeMap<String, Vec<u8>>) {
+        self.bridge.jdk.set_assets(assets);
+    }
+
     pub fn has_gl_renderer(&self) -> bool {
         self.bridge.context.gl_renderer.is_some()
     }

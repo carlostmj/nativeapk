@@ -30,6 +30,11 @@ pub enum JdkClass {
     Collections,
     NioBuffer,
     IoWriter,
+    AssetManager,
+    AssetFileDescriptor,
+    InputStream,
+    OutputStream,
+    ByteArrayOutputStream,
     Runnable,
     Unknown,
 }
@@ -92,6 +97,11 @@ impl JdkClass {
             | "Ljava/nio/ShortBuffer;"
             | "Ljava/nio/Buffer;" => Self::NioBuffer,
             "Ljava/io/StringWriter;" | "Ljava/io/PrintWriter;" => Self::IoWriter,
+            "Landroid/content/res/AssetManager;" => Self::AssetManager,
+            "Landroid/content/res/AssetFileDescriptor;" => Self::AssetFileDescriptor,
+            "Ljava/io/InputStream;" | "Ljava/io/ByteArrayInputStream;" => Self::InputStream,
+            "Ljava/io/OutputStream;" => Self::OutputStream,
+            "Ljava/io/ByteArrayOutputStream;" => Self::ByteArrayOutputStream,
             "Ljava/lang/Runnable;" => Self::Runnable,
             _ => Self::Unknown,
         }
@@ -107,13 +117,268 @@ pub struct JdkStore {
     ints: BTreeMap<u32, i32>,
     buffers: BTreeMap<u32, Vec<DalvikValue>>,
     iterators: BTreeMap<u32, (Vec<DalvikValue>, usize)>,
+    assets: BTreeMap<String, Vec<u8>>,
+    input_streams: BTreeMap<u32, (Vec<u8>, usize)>,
+    byte_outputs: BTreeMap<u32, Vec<u8>>,
+    file_paths: BTreeMap<u32, String>,
+    asset_descriptors: BTreeMap<u32, String>,
     next_alloc_id: u32,
 }
 
 impl JdkStore {
+    pub fn set_assets(&mut self, assets: BTreeMap<String, Vec<u8>>) {
+        self.assets = assets;
+    }
+
+    pub fn handle_invoke_with_arrays(
+        &mut self,
+        class_desc: &str,
+        method_name: &str,
+        args: &[DalvikValue],
+        arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
+    ) -> HostCallOutcome {
+        match JdkClass::from_descriptor(class_desc) {
+            JdkClass::AssetManager => self.handle_asset_manager(method_name, args),
+            JdkClass::AssetFileDescriptor => self.handle_asset_file_descriptor(method_name, args),
+            JdkClass::InputStream => self.handle_input_stream(method_name, args, arrays),
+            JdkClass::OutputStream | JdkClass::ByteArrayOutputStream => {
+                self.handle_output_stream(method_name, args, arrays)
+            }
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
     fn alloc_id(&mut self) -> u32 {
         self.next_alloc_id = self.next_alloc_id.max(20_000) + 1;
         self.next_alloc_id
+    }
+
+    fn handle_asset_manager(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        match method_name {
+            "open" | "openFd" => {
+                let path = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+                let normalized = normalize_asset_path(&path);
+                let Some(data) = self.assets.get(&normalized).cloned() else {
+                    if std::env::var_os("NA_TRACE_IO").is_some() {
+                        eprintln!("[na-io] asset miss: {normalized}");
+                    }
+                    return HostCallOutcome::Handled(DalvikValue::Null);
+                };
+                let id = self.alloc_id();
+                if method_name == "openFd" {
+                    self.asset_descriptors.insert(id, normalized);
+                    return HostCallOutcome::Handled(DalvikValue::Object {
+                        id,
+                        class_name: "Landroid/content/res/AssetFileDescriptor;".into(),
+                    });
+                }
+                if std::env::var_os("NA_TRACE_IO").is_some() {
+                    eprintln!("[na-io] asset open: {normalized} ({} bytes)", data.len());
+                }
+                self.input_streams.insert(id, (data, 0));
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id,
+                    class_name: "Ljava/io/InputStream;".into(),
+                })
+            }
+            "list" => HostCallOutcome::Handled(DalvikValue::Null),
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_asset_file_descriptor(
+        &mut self,
+        method_name: &str,
+        args: &[DalvikValue],
+    ) -> HostCallOutcome {
+        let id = obj_id(args.first()).unwrap_or(0);
+        let path = self.asset_descriptors.get(&id).cloned().unwrap_or_default();
+        match method_name {
+            "getLength" | "getDeclaredLength" => HostCallOutcome::Handled(DalvikValue::Long(
+                self.assets.get(&path).map_or(-1, |bytes| bytes.len() as i64),
+            )),
+            "createInputStream" => {
+                let Some(bytes) = self.assets.get(&path).cloned() else {
+                    return HostCallOutcome::Handled(DalvikValue::Null);
+                };
+                let stream_id = self.alloc_id();
+                self.input_streams.insert(stream_id, (bytes, 0));
+                HostCallOutcome::Handled(DalvikValue::Object {
+                    id: stream_id,
+                    class_name: "Ljava/io/FileInputStream;".into(),
+                })
+            }
+            "close" => {
+                self.asset_descriptors.remove(&id);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "getFileDescriptor" => HostCallOutcome::Handled(DalvikValue::Object {
+                id: id.wrapping_add(1),
+                class_name: "Ljava/io/FileDescriptor;".into(),
+            }),
+            "getStartOffset" => HostCallOutcome::Handled(DalvikValue::Long(0)),
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_file(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+        let id = obj_id(args.first()).unwrap_or(0);
+        match method_name {
+            "<init>" => {
+                let path = match args.get(1) {
+                    Some(DalvikValue::String(parent)) => {
+                        if let Some(child) = args.get(2) {
+                            join_file_path(parent, &child.as_display())
+                        } else {
+                            parent.clone()
+                        }
+                    }
+                    Some(DalvikValue::Object { id: parent_id, .. }) => {
+                        let parent = self.file_paths.get(parent_id).cloned().unwrap_or_else(|| "./na_data".into());
+                        let child = args.get(2).map(DalvikValue::as_display).unwrap_or_default();
+                        join_file_path(&parent, &child)
+                    }
+                    _ => String::new(),
+                };
+                self.file_paths.insert(id, normalize_file_path(&path));
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "getPath" | "toString" => HostCallOutcome::Handled(DalvikValue::String(
+                self.file_paths.get(&id).cloned().unwrap_or_else(|| "./na_data".into()),
+            )),
+            "getAbsolutePath" | "getCanonicalPath" => {
+                let path = self.file_paths.get(&id).cloned().unwrap_or_else(|| "./na_data".into());
+                HostCallOutcome::Handled(DalvikValue::String(if path.starts_with('/') || path.contains(":/") {
+                    path
+                } else {
+                    format!("C:/nativeapk/{path}")
+                }))
+            }
+            "getName" => {
+                let path = self.file_paths.get(&id).cloned().unwrap_or_default();
+                HostCallOutcome::Handled(DalvikValue::String(path.rsplit('/').next().unwrap_or(&path).into()))
+            }
+            "getParent" => {
+                let path = self.file_paths.get(&id).cloned().unwrap_or_default();
+                HostCallOutcome::Handled(DalvikValue::String(path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()))
+            }
+            "exists" | "isFile" | "canRead" => {
+                let path = self.file_paths.get(&id).cloned().unwrap_or_default();
+                let exists = self.assets.contains_key(&normalize_asset_path(&path));
+                HostCallOutcome::Handled(DalvikValue::Int(i32::from(exists)))
+            }
+            "isDirectory" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+            "length" => {
+                let path = self.file_paths.get(&id).cloned().unwrap_or_default();
+                let len = self.assets.get(&normalize_asset_path(&path)).map_or(0, |b| b.len() as i64);
+                HostCallOutcome::Handled(DalvikValue::Long(len))
+            }
+            "lastModified" => HostCallOutcome::Handled(DalvikValue::Long(0)),
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_input_stream(
+        &mut self,
+        method_name: &str,
+        args: &[DalvikValue],
+        arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
+    ) -> HostCallOutcome {
+        let Some(id) = obj_id(args.first()) else {
+            return HostCallOutcome::Handled(DalvikValue::Int(-1));
+        };
+        match method_name {
+            "read" => {
+                let Some((data, cursor)) = self.input_streams.get_mut(&id) else {
+                    return HostCallOutcome::Handled(DalvikValue::Int(-1));
+                };
+                if args.len() == 1 {
+                    let value = data.get(*cursor).copied().map(i32::from).unwrap_or(-1);
+                    if value >= 0 { *cursor += 1; }
+                    if value < 0 && std::env::var_os("NA_TRACE_IO").is_some() {
+                        eprintln!("[na-io] input stream EOF id={id}, bytes_read={cursor}");
+                    }
+                    return HostCallOutcome::Handled(DalvikValue::Int(value));
+                }
+                let Some(DalvikValue::Object { id: array_id, .. }) = args.get(1) else {
+                    return HostCallOutcome::Handled(DalvikValue::Int(-1));
+                };
+                let offset = args.get(2).map(DalvikValue::as_int).unwrap_or(0).max(0) as usize;
+                let requested = args.get(3).map(DalvikValue::as_int).unwrap_or(i32::MAX).max(0) as usize;
+                let count = requested.min(data.len().saturating_sub(*cursor));
+                if count == 0 { return HostCallOutcome::Handled(DalvikValue::Int(-1)); }
+                if let Some(target) = arrays.get_mut(array_id) {
+                    for i in 0..count {
+                        if let Some(slot) = target.get_mut(offset + i) {
+                            *slot = DalvikValue::Int(data[*cursor + i] as i8 as i32);
+                        }
+                    }
+                }
+                *cursor += count;
+                HostCallOutcome::Handled(DalvikValue::Int(count as i32))
+            }
+            "available" => {
+                let remaining = self.input_streams.get(&id)
+                    .map(|(data, cursor)| data.len().saturating_sub(*cursor) as i32)
+                    .unwrap_or(0);
+                HostCallOutcome::Handled(DalvikValue::Int(remaining))
+            }
+            "skip" => {
+                let amount = args.get(1).map(DalvikValue::as_long).unwrap_or(0).max(0) as usize;
+                let skipped = if let Some((data, cursor)) = self.input_streams.get_mut(&id) {
+                    let count = amount.min(data.len().saturating_sub(*cursor));
+                    *cursor += count;
+                    count
+                } else { 0 };
+                HostCallOutcome::Handled(DalvikValue::Long(skipped as i64))
+            }
+            "close" => {
+                self.input_streams.remove(&id);
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            _ => HostCallOutcome::Unhandled,
+        }
+    }
+
+    fn handle_output_stream(
+        &mut self,
+        method_name: &str,
+        args: &[DalvikValue],
+        arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
+    ) -> HostCallOutcome {
+        let id = obj_id(args.first()).unwrap_or(0);
+        match method_name {
+            "<init>" => {
+                self.byte_outputs.entry(id).or_default();
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "write" => {
+                let output = self.byte_outputs.entry(id).or_default();
+                if let Some(DalvikValue::Object { id: array_id, .. }) = args.get(1) {
+                    if let Some(bytes) = arrays.get(array_id) {
+                        let offset = args.get(2).map(DalvikValue::as_int).unwrap_or(0).max(0) as usize;
+                        let count = args.get(3).map(DalvikValue::as_int).unwrap_or(bytes.len() as i32).max(0) as usize;
+                        output.extend(bytes.iter().skip(offset).take(count).map(|v| v.as_int() as i8 as u8));
+                    }
+                } else if let Some(value) = args.get(1) {
+                    output.push(value.as_int() as u8);
+                }
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "flush" | "close" => HostCallOutcome::Handled(DalvikValue::Void),
+            "toByteArray" => {
+                let bytes = self.byte_outputs.get(&id).cloned().unwrap_or_default();
+                if std::env::var_os("NA_TRACE_IO").is_some() {
+                    eprintln!("[na-io] byte output id={id}, {} bytes", bytes.len());
+                }
+                let array_id = arrays.keys().max().copied().unwrap_or(50_000).saturating_add(1);
+                arrays.insert(array_id, bytes.into_iter().map(|byte| DalvikValue::Int(byte as i8 as i32)).collect());
+                HostCallOutcome::Handled(DalvikValue::Object { id: array_id, class_name: "[B".into() })
+            }
+            "size" => HostCallOutcome::Handled(DalvikValue::Int(self.byte_outputs.get(&id).map_or(0, |v| v.len() as i32))),
+            "reset" => { self.byte_outputs.entry(id).or_default().clear(); HostCallOutcome::Handled(DalvikValue::Void) }
+            _ => HostCallOutcome::Unhandled,
+        }
     }
 
     pub fn set_buffer_first_int(&mut self, id: u32, val: i32) {
@@ -143,7 +408,7 @@ impl JdkStore {
             JdkClass::AtomicInteger => self.handle_atomic_int(method_name, args),
             JdkClass::Executor => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Thread => handle_thread(method_name),
-            JdkClass::File => handle_file(method_name),
+            JdkClass::File => self.handle_file(method_name, args),
             JdkClass::StackTraceElement => handle_stack_trace_element(method_name),
             JdkClass::Objects => handle_objects(method_name, args),
             JdkClass::Class => handle_class(method_name, args),
@@ -157,6 +422,11 @@ impl JdkStore {
             JdkClass::Collections => self.handle_collections(method_name),
             JdkClass::NioBuffer => self.handle_nio_buffer(class_desc, method_name, args),
             JdkClass::IoWriter => handle_io_writer(method_name, args),
+            JdkClass::AssetManager
+            | JdkClass::AssetFileDescriptor
+            | JdkClass::InputStream
+            | JdkClass::OutputStream
+            | JdkClass::ByteArrayOutputStream => HostCallOutcome::Unhandled,
             JdkClass::Runnable => HostCallOutcome::Handled(DalvikValue::Void),
             JdkClass::Unknown => HostCallOutcome::Unhandled,
         }
@@ -746,17 +1016,6 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
     }
 }
 
-fn handle_file(method_name: &str) -> HostCallOutcome {
-    match method_name {
-        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
-        "getAbsolutePath" | "getPath" => {
-            HostCallOutcome::Handled(DalvikValue::String("./na_data".into()))
-        }
-        "exists" => HostCallOutcome::Handled(DalvikValue::Int(1)),
-        _ => HostCallOutcome::Handled(DalvikValue::Void),
-    }
-}
-
 fn handle_stack_trace_element(method_name: &str) -> HostCallOutcome {
     match method_name {
         "getClassName" => {
@@ -922,6 +1181,26 @@ fn handle_arrays(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         }
         "equals" => HostCallOutcome::Handled(DalvikValue::Int(i32::from(args.first() == args.get(1)))),
         _ => HostCallOutcome::Handled(DalvikValue::Void),
+    }
+}
+
+fn normalize_file_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn normalize_asset_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./").trim_start_matches('/');
+    normalized.strip_prefix("assets/").unwrap_or(normalized).to_string()
+}
+
+fn join_file_path(parent: &str, child: &str) -> String {
+    if child.starts_with('/') || child.contains(":/") {
+        normalize_file_path(child)
+    } else if parent.is_empty() {
+        normalize_file_path(child)
+    } else {
+        format!("{}/{}", parent.trim_end_matches('/'), child.trim_start_matches('/'))
     }
 }
 

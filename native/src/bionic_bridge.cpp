@@ -110,13 +110,11 @@ NA_SYSV_ABI int shim_android_log_write(int prio, const char* tag, const char* te
     return 0;
 }
 
-NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fmt, ...) {
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
-    va_end(ap);
-    return shim_android_log_write(prio, tag, buf);
+NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fmt) {
+    // Android's variadic format arguments use the guest SysV ABI's va_list
+    // layout, which Clang for Windows cannot consume from a host C++ function.
+    // Preserve the message text without interpreting guest varargs.
+    return shim_android_log_write(prio, tag, fmt);
 }
 
 NA_SYSV_ABI void* shim_dlopen(const char*, int) { return nullptr; }

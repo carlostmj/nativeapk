@@ -59,9 +59,11 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
         if run_vm {
             println!("--- Executando {main_act}.onCreate na Mini VM Dalvik ---");
             clear_native_assets();
+            let mut java_assets = BTreeMap::new();
             if let Ok(assets) = read_apk_assets(apk_path) {
                 for (rel, bytes) in assets {
                     register_native_asset(&rel, &bytes);
+                    java_assets.insert(rel, bytes);
                 }
             }
             let libs: BTreeMap<String, Vec<u8>> =
@@ -85,6 +87,9 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
                 libs,
                 app_meta,
             );
+            if let Some(session) = session_opt.as_mut() {
+                session.set_java_assets(java_assets);
+            }
             println!(
                 "Executado: {} | Instruções: {} | Assets AAssetManager: {} | GLSurfaceView: {} | Renderer: {}",
                 report.executed,
