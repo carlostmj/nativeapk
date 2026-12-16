@@ -12,6 +12,11 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define NA_SYSV_ABI __attribute__((sysv_abi))
 #else
@@ -291,6 +296,16 @@ ResolvedSymbol resolve_symbol(const char* name) noexcept {
         if (void* audio_addr = na::audio::resolve_audio_symbol(name)) {
             return ResolvedSymbol{audio_addr, SymbolCategory::Io};
         }
+#if defined(_WIN32) && defined(__i386__)
+        // Android's C runtime exports many ISO C entry points under the same
+        // names as the Windows CRT. Reuse those where the ABI matches (i686
+        // cdecl) instead of routing an otherwise valid import to a no-op.
+        if (HMODULE crt = ::GetModuleHandleW(L"msvcrt.dll")) {
+            if (FARPROC proc = ::GetProcAddress(crt, name)) {
+                return ResolvedSymbol{reinterpret_cast<void*>(proc), SymbolCategory::Io};
+            }
+        }
+#endif
     }
     return ResolvedSymbol{
         reinterpret_cast<void*>(&shim_fallback_stub),

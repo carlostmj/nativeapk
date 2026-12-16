@@ -382,7 +382,12 @@ NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
         if (sym.st_shndx != 0) return static_cast<uint32_t>(load_bias + sym.st_value);
         if (sym.st_name >= dm.strsz) return 0;
         const auto resolved = na::bionic::resolve_symbol(strs + sym.st_name);
-        if (resolved.category == na::bionic::SymbolCategory::FallbackStub) ++rep.stubbed_symbols;
+        if (resolved.category == na::bionic::SymbolCategory::FallbackStub) {
+            ++rep.stubbed_symbols;
+            if (std::getenv("NA_TRACE_NATIVE")) {
+                std::fprintf(stderr, "[na-native] unresolved ELF import: %s\n", strs + sym.st_name);
+            }
+        }
         else ++rep.bionic_symbols_resolved;
         return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(resolved.address));
     };
