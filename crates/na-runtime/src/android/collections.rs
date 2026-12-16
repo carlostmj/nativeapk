@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use na_dex::{DalvikValue, HostCallOutcome};
 
-/// Classes JDK suportadas pelos stubs de coleções e concorrência na Etapa 2.
+/// Classes JDK suportadas pelos stubs de coleções, strings e reflexão na Etapa 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JdkClass {
+    String,
     HashMap,
     HashSet,
     ArrayList,
@@ -12,14 +13,18 @@ pub enum JdkClass {
     AtomicReference,
     WeakReference,
     Thread,
+    StackTraceElement,
     Objects,
     Class,
+    Throwable,
+    Pattern,
     Unknown,
 }
 
 impl JdkClass {
     pub fn from_descriptor(desc: &str) -> Self {
         match desc {
+            "Ljava/lang/String;" => Self::String,
             "Ljava/util/HashMap;" | "Ljava/util/WeakHashMap;" | "Ljava/util/LinkedHashMap;" => {
                 Self::HashMap
             }
@@ -29,8 +34,15 @@ impl JdkClass {
             "Ljava/util/concurrent/atomic/AtomicReference;" => Self::AtomicReference,
             "Ljava/lang/ref/WeakReference;" => Self::WeakReference,
             "Ljava/lang/Thread;" => Self::Thread,
+            "Ljava/lang/StackTraceElement;" => Self::StackTraceElement,
             "Ljava/util/Objects;" => Self::Objects,
             "Ljava/lang/Class;" => Self::Class,
+            "Ljava/lang/Throwable;"
+            | "Ljava/lang/Exception;"
+            | "Ljava/lang/RuntimeException;"
+            | "Ljava/lang/IllegalStateException;"
+            | "Ljava/lang/IllegalArgumentException;" => Self::Throwable,
+            "Ljava/util/regex/Pattern;" => Self::Pattern,
             _ => Self::Unknown,
         }
     }
@@ -52,6 +64,7 @@ impl JdkStore {
         args: &[DalvikValue],
     ) -> HostCallOutcome {
         match JdkClass::from_descriptor(class_desc) {
+            JdkClass::String => handle_string(method_name, args),
             JdkClass::HashMap => self.handle_map(method_name, args),
             JdkClass::HashSet | JdkClass::CopyOnWriteArraySet => self.handle_set(method_name, args),
             JdkClass::ArrayList => self.handle_list(method_name, args),
@@ -59,15 +72,22 @@ impl JdkStore {
                 self.handle_ref(method_name, args)
             }
             JdkClass::Thread => handle_thread(method_name),
+            JdkClass::StackTraceElement => handle_stack_trace_element(method_name),
             JdkClass::Objects => handle_objects(method_name, args),
             JdkClass::Class => handle_class(method_name, args),
+            JdkClass::Throwable => handle_throwable(method_name, args),
+            JdkClass::Pattern => handle_pattern(method_name),
             JdkClass::Unknown => HostCallOutcome::Unhandled,
         }
     }
 
     fn handle_map(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(id) = obj_id(args.first()) else {
-            return HostCallOutcome::Unhandled;
+            return match method_name {
+                "containsKey" | "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                "size" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                _ => HostCallOutcome::Handled(DalvikValue::Null),
+            };
         };
         match method_name {
             "<init>" => {
@@ -119,7 +139,12 @@ impl JdkStore {
 
     fn handle_set(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(id) = obj_id(args.first()) else {
-            return HostCallOutcome::Unhandled;
+            return match method_name {
+                "contains" | "add" | "remove" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+                "size" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            };
         };
         match method_name {
             "<init>" => {
@@ -159,7 +184,7 @@ impl JdkStore {
 
     fn handle_list(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(id) = obj_id(args.first()) else {
-            return HostCallOutcome::Unhandled;
+            return HostCallOutcome::Handled(DalvikValue::Null);
         };
         match method_name {
             "<init>" => {
@@ -197,7 +222,7 @@ impl JdkStore {
 
     fn handle_ref(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         let Some(id) = obj_id(args.first()) else {
-            return HostCallOutcome::Unhandled;
+            return HostCallOutcome::Handled(DalvikValue::Null);
         };
         match method_name {
             "<init>" => {
@@ -230,6 +255,37 @@ impl JdkStore {
     }
 }
 
+fn handle_string(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    let s = args.first().map(DalvikValue::as_display).unwrap_or_default();
+    match method_name {
+        "equals" => {
+            let rhs = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::Int(i32::from(s == rhs)))
+        }
+        "equalsIgnoreCase" => {
+            let rhs = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.eq_ignore_ascii_case(&rhs))))
+        }
+        "contains" => {
+            let sub = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.contains(&sub))))
+        }
+        "startsWith" => {
+            let p = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.starts_with(&p))))
+        }
+        "endsWith" => {
+            let p = args.get(1).map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.ends_with(&p))))
+        }
+        "length" => HostCallOutcome::Handled(DalvikValue::Int(s.len() as i32)),
+        "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(i32::from(s.is_empty()))),
+        "trim" => HostCallOutcome::Handled(DalvikValue::String(s.trim().to_string())),
+        "valueOf" => HostCallOutcome::Handled(DalvikValue::String(s)),
+        _ => HostCallOutcome::Unhandled,
+    }
+}
+
 fn handle_thread(method_name: &str) -> HostCallOutcome {
     match method_name {
         "currentThread" => HostCallOutcome::Handled(DalvikValue::Object {
@@ -237,7 +293,22 @@ fn handle_thread(method_name: &str) -> HostCallOutcome {
             class_name: "Ljava/lang/Thread;".into(),
         }),
         "getName" => HostCallOutcome::Handled(DalvikValue::String("main".into())),
+        "getStackTrace" => HostCallOutcome::Handled(DalvikValue::Object {
+            id: 9002,
+            class_name: "[Ljava/lang/StackTraceElement;".into(),
+        }),
         _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn handle_stack_trace_element(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "getClassName" => {
+            HostCallOutcome::Handled(DalvikValue::String("com.nativeapk.MainActivity".into()))
+        }
+        "getMethodName" => HostCallOutcome::Handled(DalvikValue::String("onCreate".into())),
+        "getLineNumber" => HostCallOutcome::Handled(DalvikValue::Int(1)),
+        _ => HostCallOutcome::Handled(DalvikValue::String(String::new())),
     }
 }
 
@@ -262,6 +333,31 @@ fn handle_class(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
             HostCallOutcome::Handled(DalvikValue::String(s))
         }
         _ => HostCallOutcome::Unhandled,
+    }
+}
+
+fn handle_throwable(method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
+    match method_name {
+        "<init>" => HostCallOutcome::Handled(DalvikValue::Void),
+        "getMessage" => {
+            let m = args.first().map(DalvikValue::as_display).unwrap_or_default();
+            HostCallOutcome::Handled(DalvikValue::String(m))
+        }
+        _ => HostCallOutcome::Handled(DalvikValue::Void),
+    }
+}
+
+fn handle_pattern(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "compile" => HostCallOutcome::Handled(DalvikValue::Object {
+            id: 9003,
+            class_name: "Ljava/util/regex/Pattern;".into(),
+        }),
+        "matcher" => HostCallOutcome::Handled(DalvikValue::Object {
+            id: 9004,
+            class_name: "Ljava/util/regex/Matcher;".into(),
+        }),
+        _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
     }
 }
 

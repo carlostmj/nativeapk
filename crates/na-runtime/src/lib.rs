@@ -13,9 +13,10 @@ pub use ffi::{
     call_jni_onload, clear_native_assets, find_elf_export, gl_attach_window, gl_detach_window,
     gl_render_frame, inspect_arm64_elf_bytes, inspect_elf_bytes, invoke_java_i64,
     load_elf_x86_64_bytes, native_asset_count, probe_gpu_opengl, query_native_core,
-    register_native_asset, smoke_test_libgdx_buffer, Arm64AnalysisReport, ElfArch,
-    ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend, HostArch, HostOs,
-    JniCallReport, NativeCoreInfo, SubsystemState,
+    register_native_asset, run_native_activity, smoke_test_libgdx_buffer, Arm64AnalysisReport,
+    ElfArch, ElfInspectReport, ElfLoadReport, ElfStatus, GpuProbeReport, GraphicsBackend,
+    HostArch, HostOs, JniCallReport, NativeActivityReport, NativeActivityStatus, NativeCoreInfo,
+    SubsystemState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

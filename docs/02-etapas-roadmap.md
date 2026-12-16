@@ -45,6 +45,7 @@ Este roadmap foi desenhado para entregar progresso visível em **todas as fases*
   - Alocação de memória (`malloc`/`calloc`/`realloc`/`free`), strings (`memcpy`/`__memcpy_chk`/`strtol`/etc.), stdio (`fopen`/`fread`/`fclose`), `pthread_mutex`/`pthread_once`, `math` (`sin`/`cos`/`sqrt`/`pow`/`ldexp`), `dlopen`/`dlsym`, `__system_property_get` e `__android_log_print`.
 - [x] **Ponte JNI (`JNIEnv`, `JavaVM`):** ligar chamadas C/C++ ↔ runtime em Rust (`JNI_OnLoad`, `FindClass`, `GetFieldID`, `RegisterNatives`, `NewDirectByteBuffer`/`GetDirectBufferAddress`), além de reescrita `%fs:0x28` → `%gs:0x1480` no Windows.
 - [x] **Gráficos (`gles_bridge.cpp` — base inicial WGL/OpenGL ES + EGL):** shims `sysv_abi` de `gl*`/`egl*`, `ANativeWindow_*`, contexto hardware WGL e renderização OpenGL 60 FPS no `na-stub --gl`.
+- [x] **Runner `ANativeActivity` (`native_activity.cpp`):** execução de `ANativeActivity_onCreate`, ciclo de vida `ANativeActivityCallbacks` e teste integrado com `.so` ELF64 `x86_64` compilado via `clang` (`AAssetManager` + OpenGL ES).
 
 **Critério de pronto:** rodar um sample oficial do Android NDK (`native-activity` ou `gles3jni` x86_64) abrindo direto em janela nativa com renderização 3D em hardware.
 

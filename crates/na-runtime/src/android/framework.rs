@@ -46,6 +46,7 @@ pub enum FrameworkClass {
     Log,
     Activity,
     TextView,
+    ViewConfiguration,
     StringBuilder,
     System,
     Object,
@@ -60,6 +61,7 @@ impl FrameworkClass {
             | "Landroidx/appcompat/app/AppCompatActivity;"
             | "Landroidx/activity/ComponentActivity;" => Self::Activity,
             "Landroid/widget/TextView;" => Self::TextView,
+            "Landroid/view/ViewConfiguration;" => Self::ViewConfiguration,
             "Ljava/lang/StringBuilder;" => Self::StringBuilder,
             "Ljava/lang/System;" => Self::System,
             "Ljava/lang/Object;" => Self::Object,
@@ -123,6 +125,7 @@ impl FrameworkState {
             FrameworkClass::Log => self.handle_log(method_name, args),
             FrameworkClass::Activity => self.handle_activity(method_name, args),
             FrameworkClass::TextView => self.handle_text_view(method_name, args),
+            FrameworkClass::ViewConfiguration => handle_view_configuration(method_name),
             FrameworkClass::StringBuilder => self.handle_string_builder(method_name, args),
             FrameworkClass::System => self.handle_system(method_name, args),
             FrameworkClass::Object | FrameworkClass::Unknown => HostCallOutcome::Unhandled,
@@ -145,7 +148,17 @@ impl FrameworkState {
 
     fn handle_activity(&mut self, method_name: &str, args: &[DalvikValue]) -> HostCallOutcome {
         match method_name {
-            "<init>" | "onCreate" => HostCallOutcome::Handled(DalvikValue::Void),
+            "<init>" | "onCreate" | "finish" | "runOnUiThread" => {
+                HostCallOutcome::Handled(DalvikValue::Void)
+            }
+            "getWindow" => HostCallOutcome::Handled(DalvikValue::Object {
+                id: 2020,
+                class_name: "Landroid/view/Window;".into(),
+            }),
+            "getWindowManager" => HostCallOutcome::Handled(DalvikValue::Object {
+                id: 2002,
+                class_name: "Landroid/view/WindowManager;".into(),
+            }),
             "setContentView" => {
                 match args.get(1) {
                     Some(DalvikValue::Int(layout_id)) => {
@@ -238,6 +251,14 @@ impl FrameworkState {
             "nanoTime" => HostCallOutcome::Handled(DalvikValue::Long(1_000_000)),
             _ => HostCallOutcome::Unhandled,
         }
+    }
+}
+
+fn handle_view_configuration(method_name: &str) -> HostCallOutcome {
+    match method_name {
+        "getLongPressTimeout" => HostCallOutcome::Handled(DalvikValue::Int(500)),
+        "getTapTimeout" => HostCallOutcome::Handled(DalvikValue::Int(100)),
+        _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
     }
 }
 

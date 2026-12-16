@@ -360,19 +360,18 @@ impl DalvikVm {
             return Ok(DalvikValue::Void);
         };
 
-        // 1. Tenta resolver método implementado dentro do próprio DEX (exceto super explícito de Framework).
-        if kind != InvokeKind::Super {
-            if let Ok((_, target)) = dex.find_method_in_class(&method_meta.class_type, &method_meta.name) {
-                if target.code.is_some() {
-                    return self.execute_method_depth(
-                        dex,
-                        &target,
-                        call_args,
-                        bridge,
-                        trace,
-                        depth + 1,
-                    );
-                }
+        // 1. Tenta resolver método implementado dentro do próprio DEX (incluindo InvokeKind::Super
+        // quando a superclasse está definida no mesmo DEX, como AppCompatActivity ofuscada).
+        if let Ok((_, target)) = dex.find_method_in_class(&method_meta.class_type, &method_meta.name) {
+            if target.code.is_some() {
+                return self.execute_method_depth(
+                    dex,
+                    &target,
+                    call_args,
+                    bridge,
+                    trace,
+                    depth + 1,
+                );
             }
         }
 

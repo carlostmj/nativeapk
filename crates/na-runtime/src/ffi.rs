@@ -275,6 +275,51 @@ extern "C" {
     fn na_native_asset_count() -> u32;
     fn na_native_invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64;
     fn na_native_inspect_arm64_elf(data: *const u8, len: usize) -> NaArm64AnalysisReportRaw;
+    fn na_native_run_native_activity(
+        module_id: u32,
+        run_full_lifecycle: u8,
+    ) -> NaNativeActivityReportRaw;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NativeActivityStatus {
+    Ok = 0,
+    NoEntryPoint = 1,
+    InvalidModule = 2,
+}
+
+impl NativeActivityStatus {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Ok,
+            1 => Self::NoEntryPoint,
+            _ => Self::InvalidModule,
+        }
+    }
+}
+
+impl fmt::Display for NativeActivityStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok => f.write_str("ok"),
+            Self::NoEntryPoint => f.write_str("no_entry_point"),
+            Self::InvalidModule => f.write_str("invalid_module"),
+        }
+    }
+}
+
+#[repr(C)]
+struct NaNativeActivityReportRaw {
+    status: u32,
+    has_on_create: u8,
+    callbacks_registered: u8,
+    invoked_start: u8,
+    invoked_resume: u8,
+    invoked_window_created: u8,
+    invoked_window_destroyed: u8,
+    invoked_destroy: u8,
+    instance_ptr: u64,
 }
 
 /// Metadados estruturados retornados pelo núcleo C++20 via C ABI.
@@ -345,6 +390,19 @@ pub struct Arm64AnalysisReport {
     pub adrp_insns: u32,
     pub load_store_insns: u32,
     pub svc_insns: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeActivityReport {
+    pub status: NativeActivityStatus,
+    pub has_on_create: bool,
+    pub callbacks_registered: bool,
+    pub invoked_start: bool,
+    pub invoked_resume: bool,
+    pub invoked_window_created: bool,
+    pub invoked_window_destroyed: bool,
+    pub invoked_destroy: bool,
+    pub instance_ptr: u64,
 }
 
 /// Consulta o núcleo C++20 (`native/`) via FFI.
@@ -475,6 +533,23 @@ pub fn native_asset_count() -> u32 {
 
 pub fn invoke_java_i64(fn_addr: u64, arg0: i64, arg1: i64) -> i64 {
     unsafe { na_native_invoke_java_i64(fn_addr, arg0, arg1) }
+}
+
+pub fn run_native_activity(module_id: u32, run_full_lifecycle: bool) -> NativeActivityReport {
+    let raw = unsafe {
+        na_native_run_native_activity(module_id, if run_full_lifecycle { 1 } else { 0 })
+    };
+    NativeActivityReport {
+        status: NativeActivityStatus::from_raw(raw.status),
+        has_on_create: raw.has_on_create != 0,
+        callbacks_registered: raw.callbacks_registered != 0,
+        invoked_start: raw.invoked_start != 0,
+        invoked_resume: raw.invoked_resume != 0,
+        invoked_window_created: raw.invoked_window_created != 0,
+        invoked_window_destroyed: raw.invoked_window_destroyed != 0,
+        invoked_destroy: raw.invoked_destroy != 0,
+        instance_ptr: raw.instance_ptr,
+    }
 }
 
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {

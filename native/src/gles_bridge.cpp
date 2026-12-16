@@ -80,6 +80,13 @@ void run_win32_gl_probe(ProbeStrings& cache) noexcept {
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
 }
+
+struct ActiveWin32Surface {
+    HWND hwnd = nullptr;
+    HDC hdc = nullptr;
+    HGLRC hrc = nullptr;
+};
+ActiveWin32Surface g_surface;
 #endif
 
 // --- Shims SysV AMD64 de OpenGL ES 2.0/3.0 & EGL ---
@@ -237,7 +244,14 @@ NA_SYSV_ABI void* shim_egl_create_context(void*, void*, void*, const int32_t*) {
     return reinterpret_cast<void*>(4);
 }
 NA_SYSV_ABI uint32_t shim_egl_make_current(void*, void*, void*, void*) { return 1; }
-NA_SYSV_ABI uint32_t shim_egl_swap_buffers(void*, void*) { return 1; }
+NA_SYSV_ABI uint32_t shim_egl_swap_buffers(void*, void*) {
+#if defined(_WIN32)
+    if (g_surface.hdc) {
+        SwapBuffers(g_surface.hdc);
+    }
+#endif
+    return 1;
+}
 NA_SYSV_ABI void* shim_egl_get_proc_address(const char* name) {
 #if defined(_WIN32)
     return name ? reinterpret_cast<void*>(wglGetProcAddress(name)) : nullptr;
@@ -324,15 +338,6 @@ void* resolve_gles_symbol(const char* name) noexcept {
 #endif
     return nullptr;
 }
-
-#if defined(_WIN32)
-struct ActiveWin32Surface {
-    HWND hwnd = nullptr;
-    HDC hdc = nullptr;
-    HGLRC hrc = nullptr;
-};
-ActiveWin32Surface g_surface;
-#endif
 
 uint8_t attach_window_surface(void* native_hwnd) noexcept {
 #if !defined(_WIN32)

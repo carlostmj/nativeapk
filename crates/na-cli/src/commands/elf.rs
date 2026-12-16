@@ -2,8 +2,9 @@ use std::path::Path;
 
 use na_apk::{read_apk_native_libs, AndroidAbi};
 use na_runtime::{
-    call_jni_onload, inspect_arm64_elf_bytes, inspect_elf_bytes, load_elf_x86_64_bytes,
-    smoke_test_libgdx_buffer, ElfStatus,
+    call_jni_onload, find_elf_export, inspect_arm64_elf_bytes, inspect_elf_bytes,
+    load_elf_x86_64_bytes, run_native_activity, smoke_test_libgdx_buffer, ElfStatus,
+    NativeActivityStatus,
 };
 
 pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(), String> {
@@ -84,6 +85,25 @@ pub fn execute(apk_path: &Path, load_x64: bool, analyze_arm64: bool) -> Result<(
                 println!(
                     "      [JNI libgdx BufferUtils(256B)] native_addr=0x{buf_addr:x}"
                 );
+            }
+
+            if abi == AndroidAbi::X86_64
+                && loaded.status == ElfStatus::Ok
+                && find_elf_export(loaded.module_id, "ANativeActivity_onCreate").is_some()
+            {
+                let na_rep = run_native_activity(loaded.module_id, true);
+                println!(
+                    "      [ANativeActivity] status={} | callbacks={} | start={} | resume={} | win_created={} | destroy={}",
+                    na_rep.status,
+                    na_rep.callbacks_registered,
+                    na_rep.invoked_start,
+                    na_rep.invoked_resume,
+                    na_rep.invoked_window_created,
+                    na_rep.invoked_destroy
+                );
+                if na_rep.status != NativeActivityStatus::Ok {
+                    return Err(format!("falha em ANativeActivity: {}", na_rep.status));
+                }
             }
         }
     }

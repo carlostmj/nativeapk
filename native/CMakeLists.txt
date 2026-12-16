@@ -10,6 +10,7 @@ add_library(na_native STATIC
     src/asset_bridge.cpp
     src/bionic_bridge.cpp
     src/jni_bridge.cpp
+    src/native_activity.cpp
     src/gles_bridge.cpp
     src/arm64_decoder.cpp
     src/elf_loader.cpp
