@@ -56,4 +56,4 @@ $env:Boost_INCLUDE_DIR = "C:\dev\boost\include"
 cargo build -p na-stub --release --target x86_64-pc-windows-gnu
 ```
 
-O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-allocator-trace-31` de `dist\Subway Surf.exe`. O runtime carrega as 19 bibliotecas ARM64, resolve `NewLocalRef` e simbolos dinamicos de `libc.so`; o Unity ainda trava porque seu verificador interno nao reconhece a regiao sintetica de memoria guest (`0x20000010`). O menu real nao foi alcancado; a meta segue aberta. Veja [o status detalhado](docs/subway-surf-status.md).
+O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-page-map-probe-35` de `dist\Subway Surf.exe`. O Unity ainda para ao consultar o ponteiro guest `0x20000010`; o menu real nao foi alcancado e a meta segue aberta. Veja [o status detalhado](docs/subway-surf-status.md).

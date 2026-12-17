@@ -6,8 +6,8 @@
 
 - APKM de entrada: `samples/com.kiloo.subwaysurf_3.73.0-99100_2arch_b1dfeca6e5db362ecbd669c0ca84afc1_apkmirror.com.apkm` (3.73.0, splits ARM64 e ARMv7, IL2CPP).
 - Executavel atual: `dist\Subway Surf.exe`.
-- Identificador: `2026.12.17-allocator-trace-31`, exibido no titulo como `Subway Surf (3.73.0) Build (...)`.
-- Tamanho: 271,089,667 bytes. O pack substitui o EXE anterior; mantenha apenas a build mais recente em `dist`.
+- Identificador: `2026.12.17-page-map-probe-35`, exibido no titulo como `Subway Surf (3.73.0) Build (...)`.
+- Tamanho: 271,090,763 bytes. O pack substitui o EXE anterior; mantenha apenas a build mais recente em `dist`.
 - Alvo do host: Windows x64 GNU com Dynarmic executando codigo ARM64 guest. O APKM local nao deve ser adicionado ao Git.
 
 ## O que funciona
@@ -27,7 +27,9 @@
 - A build 26 registrou `dlopen("libc.so", RTLD_NOLOAD)` retornando nulo. A build 27 passou a fornecer um handle guest para `libc.so`, roteia `dlsym` desse handle para trampolins ARM64 e corrige a validacao do intervalo dos trampolins (stride de 8 bytes). Isso e progresso na infraestrutura do loader, mas nao fez o menu aparecer.
 - A build 28 conectou `JNIEnv` slot 25 (`NewLocalRef`) ao handler existente; o erro de JNI ausente desapareceu. Tambem confirmou que `dlopen("libc.so", RTLD_NOLOAD)` e `dlsym("getauxval")` passam a retornar enderecos guest validos.
 - A build 31 registrou a instrucao ARM64 e os registradores do primeiro acesso invalido. O Unity consulta seu mapa interno para o endereco sintetico `0x20000010`; o mapa retorna nulo e a rotina seguinte le `[x0+0x28]`. O endereco vem da heap guest do runtime, que ainda nao esta integrada ao alocador/pagemap esperado pelo Unity. O processo continua preto e chega ao limite de 2,000,000 instrucoes em `nativeRender`; nao ha menu jogavel.
-- As execucoes de diagnostico foram encerradas depois de atingir cerca de 1.2 a 2.1 GB de memoria, para liberar recursos. A causa a resolver agora e a integracao da memoria guest com o alocador Unity; nao mascarar o acesso invalido como sucesso.
+- As builds 32 a 34 experimentaram registrar a regiao guest no pagemap. A build 33 mostrou que um hook amplo podia selecionar um objeto sintetico errado e encerrou antes da janela; foi imediatamente substituida. A build 34 restringiu a deteccao a objetos na imagem Unity sem alterar o resultado.
+- A build 35 adiciona um probe no lookup virtual do pagemap, mas esse probe ainda nao disparou no caminho bloqueado; o estado observado continua com `page_root=0` e o mesmo acesso invalido. O menu nao apareceu.
+- As execucoes de diagnostico foram encerradas depois de atingir cerca de 1.2 a 2.1 GB de memoria, para liberar recursos. A causa a resolver agora e descobrir por que o lookup virtual do alocador nao passa pelo hook e integrar a heap guest sem sobrescrever objetos sinteticos.
 - O suporte de EGL/GLES existente ainda nao esta integrado completamente ao caminho ARM64 guest. O runtime tambem precisa fornecer os objetos Android reais que Unity espera para superficie/janela e as chamadas JNI correspondentes.
 - A execucao de ARMv7 ainda nao existe; a build 3.73 usa o slice ARM64 disponivel, sem emulador.
 

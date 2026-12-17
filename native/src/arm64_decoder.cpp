@@ -5,6 +5,7 @@
 #include "na_native.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -44,6 +45,7 @@ constexpr size_t kStackSize = 128 * 1024;
 constexpr uint64_t kTrampolineBaseVa = 0x7FFF'0000ULL;
 constexpr uint64_t kLibcGuestHandle = 0x7FFE'0000ULL;
 constexpr uint64_t kReturnAddressVa = 0x7FFE'FFF0ULL;
+constexpr uint64_t kUnityGuestPageMapVa = 0x4000'0000ULL;
 constexpr size_t kMaxGuestHeapSize = 512 * 1024 * 1024;
 
 struct Arm64GuestEnv;
@@ -167,6 +169,8 @@ struct Arm64GuestEnv {
     std::vector<uint8_t> heap;
     size_t heap_bump = 16;
     std::vector<uint8_t> stack;
+    std::array<uint32_t, 4096> unity_heap_page_map{};
+    bool unity_heap_registered = false;
     std::vector<std::string> trampolines;
     std::vector<Arm64GuestRegion> regions;
     std::vector<std::pair<uint64_t, uint64_t>> executable_ranges;
@@ -216,6 +220,11 @@ struct Arm64GuestEnv {
         }
         if (va >= kStackBaseVa && va + len <= kStackBaseVa + stack.size()) {
             return stack.data() + (va - kStackBaseVa);
+        }
+        if (va >= kUnityGuestPageMapVa &&
+            va + len <= kUnityGuestPageMapVa + sizeof(unity_heap_page_map)) {
+            return reinterpret_cast<uint8_t*>(unity_heap_page_map.data()) +
+                (va - kUnityGuestPageMapVa);
         }
         return nullptr;
     }
@@ -1005,17 +1014,71 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
     uint32_t MemoryRead32(uint64_t a) override { uint64_t v=0; env.read_mem(a,4,v); return static_cast<uint32_t>(v); }
     uint64_t MemoryRead64(uint64_t a) override {
         uint64_t v=0;
+        if (!env.unity_heap_registered && jit) {
+            const uint64_t allocator = jit->GetRegister(0);
+            const uint64_t candidate = jit->GetRegister(1);
+            uint64_t page_root = 0, page_value = 0, vtable = 0, lookup_method = 0;
+            const bool valid_allocator = allocator >= env.base_va && allocator < env.base_va + env.image_size &&
+                env.read_mem(allocator, 8, vtable) && env.read_mem(vtable + 0x20, 8, lookup_method) &&
+                env.is_executable(lookup_method);
+            if (valid_allocator && candidate >= kHeapBaseVa &&
+                candidate < kHeapBaseVa + env.heap.size() && std::getenv("NA_TRACE_NATIVE") &&
+                jit->GetPC() >= lookup_method && jit->GetPC() <= lookup_method + 0x20) {
+                env.read_mem(allocator + 0x40, 8, page_root);
+                std::fprintf(stderr,
+                    "[na-unity-pagemap-probe] pc=0x%llx read=0x%llx allocator=0x%llx candidate=0x%llx root=0x%llx heap=%llu\n",
+                    static_cast<unsigned long long>(jit->GetPC()), static_cast<unsigned long long>(a),
+                    static_cast<unsigned long long>(allocator), static_cast<unsigned long long>(candidate),
+                    static_cast<unsigned long long>(page_root),
+                    static_cast<unsigned long long>(env.heap.size()));
+            }
+            if (valid_allocator && candidate >= kHeapBaseVa &&
+                candidate < kHeapBaseVa + env.heap.size() && a == allocator + 0x40 &&
+                env.read_mem(a, 8, page_root)) {
+                const uint64_t first_chunk = (kHeapBaseVa >> 28) & 0xFFF;
+                const uint64_t last_heap_byte = kHeapBaseVa + env.heap.size() - 1;
+                const uint64_t last_chunk = (last_heap_byte >> 28) & 0xFFF;
+                uint64_t table_va = page_root;
+                if (table_va == 0) {
+                    env.unity_heap_page_map.fill(0xFFFF'FFFFU);
+                    table_va = kUnityGuestPageMapVa;
+                    if (!env.write_mem(a, 8, table_va)) table_va = 0;
+                }
+                bool mapped = table_va != 0;
+                for (uint64_t chunk = first_chunk; mapped && chunk <= last_chunk; ++chunk) {
+                    const uint64_t entry_va = table_va + chunk * sizeof(uint32_t);
+                    mapped = env.write_mem(entry_va, sizeof(uint32_t), 0);
+                    env.read_mem(entry_va, sizeof(uint32_t), page_value);
+                }
+                if (mapped) {
+                    env.unity_heap_registered = true;
+                    if (std::getenv("NA_TRACE_NATIVE"))
+                        std::fprintf(stderr,
+                            "[na-unity-heap] allocator=0x%llx old_table=0x%llx table=0x%llx chunks=%llu-%llu entry=%llu bytes=%llu\n",
+                            static_cast<unsigned long long>(allocator),
+                            static_cast<unsigned long long>(page_root),
+                            static_cast<unsigned long long>(table_va),
+                            static_cast<unsigned long long>(first_chunk),
+                            static_cast<unsigned long long>(last_chunk),
+                            static_cast<unsigned long long>(page_value),
+                            static_cast<unsigned long long>(env.heap.size()));
+                }
+            }
+        }
         if (!env.read_mem(a,8,v) && a < 0x10000 && invalid_read_debug_count < 32 &&
             std::getenv("NA_TRACE_NATIVE")) {
             ++invalid_read_debug_count;
             const uint64_t pc = jit ? jit->GetPC() : 0;
             uint64_t instruction = 0;
             env.read_mem(pc, 4, instruction);
-            uint64_t allocator = 0, vtable = 0, allocator_method = 0;
+            uint64_t allocator = 0, vtable = 0, allocator_method = 0, page_root = 0, heap_entry = 0;
             const uint64_t context = jit ? jit->GetRegister(20) : 0;
+            const uint64_t heap_pointer = jit ? jit->GetRegister(24) : 0;
             env.read_mem(context + 0x180, 8, allocator);
             env.read_mem(allocator, 8, vtable);
             env.read_mem(vtable + 0x20, 8, allocator_method);
+            env.read_mem(allocator + 0x40, 8, page_root);
+            if (page_root) env.read_mem(page_root + (((heap_pointer >> 28) & 0xFFF) * 4), 4, heap_entry);
             char register_dump[1024]{};
             size_t written = 0;
             for (uint32_t reg = 0; reg < 29 && written < sizeof(register_dump); ++reg) {
@@ -1025,13 +1088,16 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
                 if (count <= 0) break;
                 written += static_cast<size_t>(count);
             }
-            std::fprintf(stderr, "[na-arm64-invalid-read] module=%s pc=0x%llx insn=0x%08llx addr=0x%llx allocator=0x%llx vtable=0x%llx alloc_method=0x%llx lr=0x%llx%s\n",
+            std::fprintf(stderr, "[na-arm64-invalid-read] module=%s pc=0x%llx insn=0x%08llx addr=0x%llx allocator=0x%llx vtable=0x%llx alloc_method=0x%llx page_root=0x%llx heap_entry=0x%llx heap_ptr=0x%llx lr=0x%llx%s\n",
                 env.current_module.c_str(), static_cast<unsigned long long>(pc),
                 static_cast<unsigned long long>(instruction),
                 static_cast<unsigned long long>(a),
                 static_cast<unsigned long long>(allocator),
                 static_cast<unsigned long long>(vtable),
                 static_cast<unsigned long long>(allocator_method),
+                static_cast<unsigned long long>(page_root),
+                static_cast<unsigned long long>(heap_entry),
+                static_cast<unsigned long long>(heap_pointer),
                 static_cast<unsigned long long>(jit ? jit->GetRegister(30) : 0),
                 register_dump);
         }
