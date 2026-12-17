@@ -46,3 +46,14 @@ ctest --test-dir native/build --output-on-failure
 ## Subway Surfers
 
 - [Estado da execu??o e bloqueios atuais](docs/subway-surf-status.md)
+
+### Windows x64 com tradução ARM64
+
+O alvo `x86_64-pc-windows-gnu` compila Dynarmic para o caminho ARM64. Ele requer CMake, Ninja, MinGW x86_64 e cabeçalhos Boost instalados. Aponte `Boost_INCLUDE_DIR` para a pasta que contém `boost/` antes de compilar:
+
+```powershell
+$env:Boost_INCLUDE_DIR = "C:\dev\boost\include"
+cargo build -p na-stub --release --target x86_64-pc-windows-gnu
+```
+
+O APK normalizado da versão 3.73 está embutido na build atual de `dist\Subway Surf.exe`. O JIT ARM64 já compila, mas ainda falta conectá-lo ao carregamento multi biblioteca do Android para iniciar o Unity.
