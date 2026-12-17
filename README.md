@@ -56,4 +56,4 @@ $env:Boost_INCLUDE_DIR = "C:\dev\boost\include"
 cargo build -p na-stub --release --target x86_64-pc-windows-gnu
 ```
 
-O APK normalizado da versão 3.73 está embutido na build atual de `dist\Subway Surf.exe`. O JIT ARM64 já compila, mas ainda falta conectá-lo ao carregamento multi biblioteca do Android para iniciar o Unity.
+O APK normalizado da versao 3.73 esta embutido na build atual `2026.12.17-arm64-abi-01` de `dist\Subway Surf.exe`. O launcher seleciona ARM64 para este APK e rejeita essas imagens no carregador x64. A tela da Unity confirma que as bibliotecas nativas ainda nao carregam; falta integrar o JIT a um carregador ARM64 multi biblioteca e aos servicos Android/JNI/GLES. Consulte [o status detalhado](docs/subway-surf-status.md).

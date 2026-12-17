@@ -745,6 +745,13 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
         rep.status = NA_ELF_UNSUPPORTED_ARCH;
         return rep;
     }
+    // AArch64 images are guest code on this host. This loader executes ELF
+    // constructors and JNI exports as host function pointers, so only the
+    // dedicated ARM64 guest runtime may load them.
+    if (elf_arch == NA_ELF_ARCH_AARCH64) {
+        rep.status = NA_ELF_UNSUPPORTED_ARCH;
+        return rep;
+    }
     const ElfMachine machine = static_cast<ElfMachine>(parsed.ehdr->e_machine);
 
     const uint64_t span = parsed.max_vaddr - parsed.min_vaddr;

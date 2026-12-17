@@ -502,6 +502,15 @@ impl FrameworkState {
                                 if loaded.has_jni_onload {
                                     let _ = call_jni_onload(loaded.module_id);
                                 }
+                            } else {
+                                self.logs.push(AndroidLogEntry {
+                                    level: AndroidLogLevel::Error,
+                                    tag: "NativeLoader".into(),
+                                    message: format!(
+                                        "{} nativa não carregada: {} (execução ARM64 convidada ainda não integrada)",
+                                        so_name, loaded.status
+                                    ),
+                                });
                             }
                         }
                     }

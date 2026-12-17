@@ -128,7 +128,16 @@ fn execute_vm_pipeline(
     #[cfg(target_arch = "x86")]
     let runtime_abi = AndroidAbi::X86;
     #[cfg(not(target_arch = "x86"))]
-    let runtime_abi = AndroidAbi::X86_64;
+    let runtime_abi = {
+        let abis = apk_meta.as_ref().map(|meta| meta.abis()).unwrap_or_default();
+        if abis.iter().any(|abi| **abi == AndroidAbi::X86_64) {
+            AndroidAbi::X86_64
+        } else if abis.iter().any(|abi| **abi == AndroidAbi::Arm64V8a) {
+            AndroidAbi::Arm64V8a
+        } else {
+            AndroidAbi::X86_64
+        }
+    };
     let native_libs: BTreeMap<String, Vec<u8>> =
         read_apk_native_libs_from_bytes(apk_bytes, Some(&runtime_abi))
             .unwrap_or_default()
