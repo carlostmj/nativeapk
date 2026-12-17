@@ -514,6 +514,7 @@ struct Arm64GuestEnv {
         if (sym == "dlerror") { cpu.x[0] = 0; return; }
         if (sym == "dlclose") { cpu.x[0] = 0; return; }
         if (sym == "getauxval") {
+            const uint64_t type = cpu.x[0];
             switch (cpu.x[0]) {
             case 6: cpu.x[0] = 4096; break; // AT_PAGESZ
             case 16: cpu.x[0] = 0xFF; break; // baseline ARM64 FP/ASIMD + crypto/CRC capabilities
@@ -521,6 +522,10 @@ struct Arm64GuestEnv {
             case 23: cpu.x[0] = 0; break; // AT_SECURE
             default: cpu.x[0] = 0; break;
             }
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-getauxval] type=%llu value=0x%llx\n",
+                    static_cast<unsigned long long>(type),
+                    static_cast<unsigned long long>(cpu.x[0]));
             return;
         }
         if (sym == "__system_property_get") {
@@ -1003,13 +1008,32 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
         if (!env.read_mem(a,8,v) && a < 0x10000 && invalid_read_debug_count < 32 &&
             std::getenv("NA_TRACE_NATIVE")) {
             ++invalid_read_debug_count;
-            std::fprintf(stderr, "[na-arm64-invalid-read] module=%s pc=0x%llx addr=0x%llx x0=0x%llx x1=0x%llx x19=0x%llx x20=0x%llx\n",
-                env.current_module.c_str(), static_cast<unsigned long long>(jit ? jit->GetPC() : 0),
+            const uint64_t pc = jit ? jit->GetPC() : 0;
+            uint64_t instruction = 0;
+            env.read_mem(pc, 4, instruction);
+            uint64_t allocator = 0, vtable = 0, allocator_method = 0;
+            const uint64_t context = jit ? jit->GetRegister(20) : 0;
+            env.read_mem(context + 0x180, 8, allocator);
+            env.read_mem(allocator, 8, vtable);
+            env.read_mem(vtable + 0x20, 8, allocator_method);
+            char register_dump[1024]{};
+            size_t written = 0;
+            for (uint32_t reg = 0; reg < 29 && written < sizeof(register_dump); ++reg) {
+                const int count = std::snprintf(register_dump + written,
+                    sizeof(register_dump) - written, " x%u=0x%llx", reg,
+                    static_cast<unsigned long long>(jit ? jit->GetRegister(reg) : 0));
+                if (count <= 0) break;
+                written += static_cast<size_t>(count);
+            }
+            std::fprintf(stderr, "[na-arm64-invalid-read] module=%s pc=0x%llx insn=0x%08llx addr=0x%llx allocator=0x%llx vtable=0x%llx alloc_method=0x%llx lr=0x%llx%s\n",
+                env.current_module.c_str(), static_cast<unsigned long long>(pc),
+                static_cast<unsigned long long>(instruction),
                 static_cast<unsigned long long>(a),
-                static_cast<unsigned long long>(jit ? jit->GetRegister(0) : 0),
-                static_cast<unsigned long long>(jit ? jit->GetRegister(1) : 0),
-                static_cast<unsigned long long>(jit ? jit->GetRegister(19) : 0),
-                static_cast<unsigned long long>(jit ? jit->GetRegister(20) : 0));
+                static_cast<unsigned long long>(allocator),
+                static_cast<unsigned long long>(vtable),
+                static_cast<unsigned long long>(allocator_method),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(30) : 0),
+                register_dump);
         }
         return v;
     }
@@ -2285,6 +2309,7 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
     set_jni_slot(21, "__jni_NewGlobalRef");
     set_jni_slot(22, "__jni_DeleteGlobalRef");
     set_jni_slot(23, "__jni_DeleteLocalRef");
+    set_jni_slot(25, "__jni_NewLocalRef");
     set_jni_slot(33, "__jni_GetMethodID");
     set_jni_slot(29, "__jni_NewObjectV");
     set_jni_slot(31, "__jni_GetObjectClass");
