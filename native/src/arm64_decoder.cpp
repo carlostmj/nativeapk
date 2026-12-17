@@ -12,6 +12,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef NA_HAS_DYNARMIC
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/config.h>
+#endif
+
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define NA_SYSV_ABI __attribute__((sysv_abi))
 #else
@@ -343,6 +348,81 @@ struct Arm64GuestEnv {
         cpu.x[0] = 0;
     }
 };
+
+#ifdef NA_HAS_DYNARMIC
+struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
+    Arm64GuestEnv& env;
+    Dynarmic::A64::Jit* jit = nullptr;
+    uint64_t ticks = 0;
+    uint32_t extern_calls = 0;
+    static constexpr uint32_t kReturnSvc = 0xFFFF;
+    static constexpr uint32_t kRetInsn = 0xD65F03C0;
+
+    explicit DynarmicCallbacks(Arm64GuestEnv& e) : env(e) {}
+    std::optional<uint32_t> MemoryReadCode(uint64_t va) override {
+        if (va >= kTrampolineBaseVa && va < kTrampolineBaseVa + env.trampolines.size() * 8ULL) {
+            const uint64_t offset = va - kTrampolineBaseVa;
+            const uint32_t slot = static_cast<uint32_t>(offset / 8);
+            if ((offset & 4) != 0) return kRetInsn;
+            return 0xD4000001U | ((slot + 1) << 5); // SVC #id, followed by RET
+        }
+        if (va == env.base_va + env.image_size) return 0xD4000001U | (kReturnSvc << 5);
+        uint64_t word = 0;
+        if (!env.read_mem(va, 4, word)) return std::nullopt;
+        return static_cast<uint32_t>(word);
+    }
+    uint8_t MemoryRead8(uint64_t a) override { uint64_t v=0; env.read_mem(a,1,v); return static_cast<uint8_t>(v); }
+    uint16_t MemoryRead16(uint64_t a) override { uint64_t v=0; env.read_mem(a,2,v); return static_cast<uint16_t>(v); }
+    uint32_t MemoryRead32(uint64_t a) override { uint64_t v=0; env.read_mem(a,4,v); return static_cast<uint32_t>(v); }
+    uint64_t MemoryRead64(uint64_t a) override { uint64_t v=0; env.read_mem(a,8,v); return v; }
+    Dynarmic::A64::Vector MemoryRead128(uint64_t a) override {
+        Dynarmic::A64::Vector v{}; if (const void* p=env.translate_ptr(a,16)) std::memcpy(v.data(),p,16); return v;
+    }
+    void MemoryWrite8(uint64_t a,uint8_t v) override { env.write_mem(a,1,v); }
+    void MemoryWrite16(uint64_t a,uint16_t v) override { env.write_mem(a,2,v); }
+    void MemoryWrite32(uint64_t a,uint32_t v) override { env.write_mem(a,4,v); }
+    void MemoryWrite64(uint64_t a,uint64_t v) override { env.write_mem(a,8,v); }
+    void MemoryWrite128(uint64_t a,Dynarmic::A64::Vector v) override {
+        if (void* p=env.translate_ptr(a,16)) std::memcpy(p,v.data(),16);
+    }
+    void InterpreterFallback(uint64_t, size_t) override { if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
+    void CallSVC(uint32_t swi) override {
+        if (!jit) return;
+        if (swi == kReturnSvc) { jit->HaltExecution(); return; }
+        if (swi == 0 || swi > env.trampolines.size()) { jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); return; }
+        ++extern_calls;
+        Arm64CpuState cpu{};
+        const auto regs = jit->GetRegisters();
+        std::copy(regs.begin(), regs.end(), cpu.x.begin());
+        cpu.sp = jit->GetSP();
+        env.dispatch_extern(env.trampolines[swi - 1], cpu);
+        jit->SetRegisters(cpu.x);
+    }
+    void ExceptionRaised(uint64_t, Dynarmic::A64::Exception) override { if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
+    void AddTicks(uint64_t n) override { ticks += n; }
+    uint64_t GetTicksRemaining() override { return 1000000000ULL - ticks; }
+    uint64_t GetCNTPCT() override { return ticks; }
+};
+
+uint64_t exec_dynarmic(Arm64GuestEnv& env, Arm64CpuState& cpu) {
+    DynarmicCallbacks callbacks(env);
+    Dynarmic::A64::UserConfig config{&callbacks};
+    config.enable_cycle_counting = false;
+    Dynarmic::A64::Jit jit(config);
+    callbacks.jit = &jit;
+    jit.SetRegisters(cpu.x);
+    jit.SetSP(cpu.sp ? cpu.sp : kStackBaseVa + kStackSize - 64);
+    jit.SetPC(cpu.pc);
+    jit.SetRegister(30, env.base_va + env.image_size);
+    jit.Run();
+    cpu.x = jit.GetRegisters();
+    cpu.sp = jit.GetSP();
+    cpu.pc = jit.GetPC();
+    cpu.steps_executed = static_cast<uint32_t>(std::min<uint64_t>(callbacks.ticks, UINT32_MAX));
+    cpu.extern_calls = callbacks.extern_calls;
+    return cpu.x[0];
+}
+#endif
 
 uint64_t exec_env(Arm64GuestEnv& env, Arm64CpuState& cpu, size_t max_steps) noexcept {
     if (!env.image || env.image_size < 4) return 0;
@@ -1169,7 +1249,7 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
                 if (!sname.empty()) {
                     const uint64_t tramp_va =
                         na::arm64::kTrampolineBaseVa +
-                        static_cast<uint64_t>(env.trampolines.size()) * 4ULL;
+                        static_cast<uint64_t>(env.trampolines.size()) * 8ULL;
                     env.trampolines.emplace_back(sname);
                     std::memcpy(image.data() + (r->r_offset - min_vaddr), &tramp_va, 8);
                 }
@@ -1206,7 +1286,11 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
     cpu.x[0] = arg0;
     cpu.x[1] = arg1;
     cpu.pc = target_va;
+#ifdef NA_HAS_DYNARMIC
+    out.return_value = na::arm64::exec_dynarmic(env, cpu);
+#else
     out.return_value = na::arm64::exec_env(env, cpu, 32768);
+#endif
     out.steps_executed = cpu.steps_executed;
     out.extern_calls = cpu.extern_calls;
     out.end_pc = cpu.pc;

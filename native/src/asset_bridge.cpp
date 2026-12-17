@@ -1,4 +1,5 @@
 #include "na_assets.hpp"
+#include "na_no_exceptions.hpp"
 
 #include <algorithm>
 #include <cstdio>

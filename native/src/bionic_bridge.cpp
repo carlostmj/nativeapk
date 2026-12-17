@@ -1,5 +1,6 @@
 #include "na_assets.hpp"
 #include "na_bionic.hpp"
+#include "na_no_exceptions.hpp"
 #include "na_gles.hpp"
 #include "na_input_audio.hpp"
 #include "na_native.h"

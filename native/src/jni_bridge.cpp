@@ -1,4 +1,5 @@
 #include "na_jni.hpp"
+#include "na_no_exceptions.hpp"
 #include "na_assets.hpp"
 
 #include <cstdlib>
@@ -150,6 +151,7 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
                          static_cast<unsigned long>(table_slot), table_array,
                          entries[0], entries[1], entries[2], entries[3]);
 #endif
+#if defined(_M_IX86) || defined(__i386__)
             const auto* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Esp);
             std::fprintf(stderr, "[na-native] fault registers eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx stack=",
                          static_cast<unsigned long>(info->ContextRecord->Eax),
@@ -164,6 +166,20 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
             std::fprintf(stderr, "\n");
             na_native_trace_guest_address(pc);
             for (int i = 0; i < 128; ++i) na_native_trace_guest_address(stack[i]);
+#elif defined(_M_X64) || defined(__x86_64__)
+            const auto* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Rsp);
+            std::fprintf(stderr, "[na-native] fault registers rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx\n",
+                         static_cast<unsigned long long>(info->ContextRecord->Rax),
+                         static_cast<unsigned long long>(info->ContextRecord->Rbx),
+                         static_cast<unsigned long long>(info->ContextRecord->Rcx),
+                         static_cast<unsigned long long>(info->ContextRecord->Rdx),
+                         static_cast<unsigned long long>(info->ContextRecord->Rsi),
+                         static_cast<unsigned long long>(info->ContextRecord->Rdi),
+                         static_cast<unsigned long long>(info->ContextRecord->Rbp),
+                         static_cast<unsigned long long>(info->ContextRecord->Rsp));
+            na_native_trace_guest_address(pc);
+            for (int i = 0; i < 128; ++i) na_native_trace_guest_address(stack[i]);
+#endif
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;

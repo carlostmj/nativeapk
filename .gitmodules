@@ -1,0 +1,3 @@
+[submodule "native/vendor/dynarmic"]
+	path = native/vendor/dynarmic
+	url = https://github.com/suyu-emu/dynarmic.git

@@ -1,4 +1,5 @@
 #include "na_input_audio.hpp"
+#include "na_no_exceptions.hpp"
 
 #include <cstring>
 #include <deque>
