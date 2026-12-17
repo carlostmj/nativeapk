@@ -42,6 +42,7 @@ constexpr size_t kHeapSize = 1024 * 1024;
 constexpr uint64_t kStackBaseVa = 0x3000'0000ULL;
 constexpr size_t kStackSize = 128 * 1024;
 constexpr uint64_t kTrampolineBaseVa = 0x7FFF'0000ULL;
+constexpr uint64_t kLibcGuestHandle = 0x7FFE'0000ULL;
 constexpr uint64_t kReturnAddressVa = 0x7FFE'FFF0ULL;
 constexpr size_t kMaxGuestHeapSize = 512 * 1024 * 1024;
 
@@ -155,6 +156,11 @@ bool eval_cond(Arm64Cond cond, const Arm64CpuState& c) noexcept {
 }
 
 struct Arm64GuestEnv {
+    struct JniMethodInfo {
+        std::string class_name;
+        std::string name;
+        std::string signature;
+    };
     uint8_t* image = nullptr;
     size_t image_size = 0;
     uint64_t base_va = kImageBaseVa;
@@ -167,6 +173,12 @@ struct Arm64GuestEnv {
     uint64_t return_va = 0;
     std::unordered_map<uint64_t, void*> host_handles;
     std::unordered_map<uint64_t, std::string> jni_classes;
+    std::unordered_map<std::string, uint64_t> jni_class_handles;
+    std::unordered_map<uint64_t, JniMethodInfo> jni_methods;
+    std::unordered_map<uint64_t, uint64_t> jni_ref_objects;
+    std::unordered_map<uint64_t, std::string> jni_object_classes;
+    std::unordered_map<uint64_t, std::string> jni_string_values;
+    std::unordered_map<uint64_t, uint64_t> jni_static_objects;
     std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<std::string, uint64_t> guest_library_handles;
     std::unordered_map<std::string, uint64_t> guest_exports;
@@ -272,10 +284,12 @@ struct Arm64GuestEnv {
         return addr;
     }
 
-    uint64_t jni_ref_for_object(uint64_t object_id) noexcept {
+    uint64_t jni_ref_for_object(uint64_t object_id, const std::string& class_name = {}) noexcept {
         if (object_id == 0) return 0;
-        if (const auto it = jni_object_refs.find(object_id); it != jni_object_refs.end())
+        if (const auto it = jni_object_refs.find(object_id); it != jni_object_refs.end()) {
+            if (!class_name.empty()) jni_object_classes[object_id] = class_name;
             return it->second;
+        }
         const uint64_t object = guest_alloc(64);
         const uint64_t local_ref_slot = guest_alloc(8);
         if (!object || !local_ref_slot) return 0;
@@ -285,7 +299,21 @@ struct Arm64GuestEnv {
         write_mem(object + 8, sizeof(uint64_t), 1);
         write_mem(local_ref_slot, sizeof(object), object);
         jni_object_refs.emplace(object_id, local_ref_slot);
+        jni_ref_objects.emplace(local_ref_slot, object_id);
+        if (!class_name.empty()) jni_object_classes[object_id] = class_name;
         return local_ref_slot;
+    }
+
+    uint64_t jni_class_ref_for_name(const std::string& name) noexcept {
+        if (const auto it = jni_class_handles.find(name); it != jni_class_handles.end())
+            return it->second;
+        const uint64_t handle = guest_alloc(name.size() + 1);
+        if (!handle) return 0;
+        if (void* dst = translate_ptr(handle, name.size() + 1))
+            std::memcpy(dst, name.c_str(), name.size() + 1);
+        jni_classes[handle] = name;
+        jni_class_handles[name] = handle;
+        return handle;
     }
 
     template <typename FnPtr>
@@ -455,13 +483,32 @@ struct Arm64GuestEnv {
             const size_t slash = name.find_last_of("/\\");
             if (slash != std::string::npos) name.erase(0, slash + 1);
             const auto found = guest_library_handles.find(name);
-            cpu.x[0] = found == guest_library_handles.end() ? 0 : found->second;
+            cpu.x[0] = found != guest_library_handles.end() ? found->second
+                : (name == "libc.so" ? kLibcGuestHandle : 0);
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-dlopen] name=%s result=0x%llx flags=0x%llx\n",
+                    name.c_str(), static_cast<unsigned long long>(cpu.x[0]),
+                    static_cast<unsigned long long>(cpu.x[1]));
             return;
         }
         if (sym == "dlsym") {
+            const uint64_t handle = cpu.x[0];
             const std::string name = read_guest_string(cpu.x[1]);
             const auto found = guest_exports.find(name);
-            cpu.x[0] = found == guest_exports.end() ? 0 : found->second;
+            if (found != guest_exports.end()) {
+                cpu.x[0] = found->second;
+            } else if (cpu.x[0] == kLibcGuestHandle) {
+                size_t index = 0;
+                while (index < trampolines.size() && trampolines[index] != name) ++index;
+                if (index == trampolines.size()) trampolines.push_back(name);
+                cpu.x[0] = kTrampolineBaseVa + static_cast<uint64_t>(index) * 8ULL;
+            } else {
+                cpu.x[0] = 0;
+            }
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-dlsym] name=%s handle=0x%llx result=0x%llx\n",
+                    name.c_str(), static_cast<unsigned long long>(handle),
+                    static_cast<unsigned long long>(cpu.x[0]));
             return;
         }
         if (sym == "dlerror") { cpu.x[0] = 0; return; }
@@ -609,14 +656,7 @@ struct Arm64GuestEnv {
         if (sym == "__jni_GetVersion") { cpu.x[0] = 0x00010006; return; }
         if (sym == "__jni_FindClass") {
             const std::string name = read_guest_string(cpu.x[1]);
-            const uint64_t handle = guest_alloc(name.size() + 1);
-            if (handle) {
-                if (void* dst = translate_ptr(handle, name.size() + 1)) {
-                    std::memcpy(dst, name.c_str(), name.size() + 1);
-                    jni_classes[handle] = name;
-                }
-            }
-            cpu.x[0] = handle;
+            cpu.x[0] = jni_class_ref_for_name(name);
             return;
         }
         if (sym == "__jni_GetJavaVM") {
@@ -661,8 +701,81 @@ struct Arm64GuestEnv {
         }
         if (sym == "__jni_ExceptionCheck") { cpu.x[0] = 0; return; }
         if (sym == "__jni_ExceptionOccurred") { cpu.x[0] = 0; return; }
-        if (sym == "__jni_GetMethodID" || sym == "__jni_GetStaticMethodID") {
-            cpu.x[0] = next_host_handle++;
+        if (sym == "__jni_GetMethodID" || sym == "__jni_GetStaticMethodID" ||
+            sym == "__jni_GetStaticFieldID") {
+            const uint64_t id = next_host_handle++;
+            const auto cls = jni_classes.find(cpu.x[1]);
+            jni_methods[id] = JniMethodInfo{
+                cls == jni_classes.end() ? "java/lang/Object" : cls->second,
+                read_guest_string(cpu.x[2]), read_guest_string(cpu.x[3])};
+            cpu.x[0] = id;
+            return;
+        }
+        if (sym == "__jni_GetStaticObjectField") {
+            const auto field = jni_methods.find(cpu.x[2]);
+            if (field == jni_methods.end()) { cpu.x[0] = 0; return; }
+            if (const auto value = jni_static_objects.find(cpu.x[2]); value != jni_static_objects.end()) {
+                cpu.x[0] = value->second;
+                return;
+            }
+            const std::string& sig = field->second.signature;
+            if (sig.size() < 3 || sig[0] != 'L' || sig.back() != ';') {
+                cpu.x[0] = 0;
+                return;
+            }
+            const std::string class_name = sig.substr(1, sig.size() - 2);
+            const uint64_t id = next_host_handle++;
+            if (class_name == "java/lang/String") jni_string_values[id] = "";
+            const uint64_t ref = jni_ref_for_object(id, class_name);
+            jni_static_objects[cpu.x[2]] = ref;
+            cpu.x[0] = ref;
+            return;
+        }
+        if (sym == "__jni_CallStaticVoidMethodV") {
+            if (const auto method = jni_methods.find(cpu.x[2]);
+                method != jni_methods.end() && std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-jni-static-void] %s->%s%s\n",
+                    method->second.class_name.c_str(), method->second.name.c_str(),
+                    method->second.signature.c_str());
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "__jni_PushLocalFrame") { cpu.x[0] = 0; return; }
+        if (sym == "__jni_PopLocalFrame") { cpu.x[0] = cpu.x[1]; return; }
+        if (sym == "__jni_NewLocalRef") { cpu.x[0] = cpu.x[1]; return; }
+        if (sym == "__jni_DeleteLocalRef") { cpu.x[0] = 0; return; }
+        if (sym == "__jni_GetObjectClass") {
+            const auto ref = jni_ref_objects.find(cpu.x[1]);
+            const auto cls = ref == jni_ref_objects.end() ? jni_object_classes.end()
+                                                           : jni_object_classes.find(ref->second);
+            cpu.x[0] = jni_class_ref_for_name(cls == jni_object_classes.end()
+                ? "java/lang/Object" : cls->second);
+            return;
+        }
+        if (sym == "__jni_NewObjectV") {
+            const auto cls = jni_classes.find(cpu.x[1]);
+            const std::string class_name = cls == jni_classes.end() ? "java/lang/Object" : cls->second;
+            cpu.x[0] = jni_ref_for_object(next_host_handle++, class_name);
+            return;
+        }
+        if (sym == "__jni_CallObjectMethodV") {
+            const auto method = jni_methods.find(cpu.x[2]);
+            if (method == jni_methods.end()) { cpu.x[0] = 0; return; }
+            if (method->second.name == "getApplicationContext" ||
+                method->second.name == "getBaseContext") { cpu.x[0] = cpu.x[1]; return; }
+            const size_t close = method->second.signature.find(')');
+            const std::string result = close == std::string::npos ? "V"
+                : method->second.signature.substr(close + 1);
+            if (result.size() < 3 || result[0] != 'L' || result.back() != ';') {
+                cpu.x[0] = 0;
+                return;
+            }
+            const std::string result_class = result.substr(1, result.size() - 2);
+            const uint64_t id = next_host_handle++;
+            if (result_class == "java/lang/String")
+                jni_string_values[id] = method->second.name == "getPackageName"
+                    ? "com.kiloo.subwaysurf" : "";
+            cpu.x[0] = jni_ref_for_object(id, result_class);
             return;
         }
         if (sym == "__jni_NewStringUTF") {
@@ -675,7 +788,24 @@ struct Arm64GuestEnv {
             cpu.x[0] = handle;
             return;
         }
-        if (sym == "__jni_GetStringUTFChars") { cpu.x[0] = cpu.x[1]; return; }
+        if (sym == "__jni_GetStringUTFChars") {
+            const auto ref = jni_ref_objects.find(cpu.x[1]);
+            if (ref == jni_ref_objects.end()) { cpu.x[0] = cpu.x[1]; return; }
+            const auto value = jni_string_values.find(ref->second);
+            if (value == jni_string_values.end()) { cpu.x[0] = 0; return; }
+            const uint64_t chars = guest_alloc(value->second.size() + 1);
+            if (chars) {
+                if (void* dst = translate_ptr(chars, value->second.size() + 1))
+                    std::memcpy(dst, value->second.c_str(), value->second.size() + 1);
+            }
+            cpu.x[0] = chars;
+            return;
+        }
+        if (sym == "__jni_GetStringUTFLength") {
+            const std::string value = read_guest_string(cpu.x[1]);
+            cpu.x[0] = value.size();
+            return;
+        }
         if (sym == "__jni_ReleaseStringUTFChars" || sym == "__jni_ReleaseStringChars") {
             cpu.x[0] = 0;
             return;
@@ -953,6 +1083,19 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
         const auto regs = jit->GetRegisters();
         std::copy(regs.begin(), regs.end(), cpu.x.begin());
         cpu.sp = jit->GetSP();
+        if (env.trampolines[swi - 1].rfind("__jni_Unimplemented_", 0) == 0 && std::getenv("NA_TRACE_NATIVE")) {
+            std::string method_detail;
+            if (swi - 1 == 142) {
+                const auto method = env.jni_methods.find(cpu.x[2]);
+                if (method != env.jni_methods.end())
+                    method_detail = " class=" + method->second.class_name + " method=" +
+                        method->second.name + method->second.signature;
+            }
+            std::fprintf(stderr, "[na-jni-missing] %s return=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                (env.trampolines[swi - 1] + method_detail).c_str(), static_cast<unsigned long long>(cpu.x[30]),
+                static_cast<unsigned long long>(cpu.x[0]), static_cast<unsigned long long>(cpu.x[1]),
+                static_cast<unsigned long long>(cpu.x[2]), static_cast<unsigned long long>(cpu.x[3]));
+        }
         env.dispatch_extern(env.trampolines[swi - 1], cpu);
         jit->SetRegisters(cpu.x);
     }
@@ -1027,7 +1170,7 @@ uint64_t exec_env(Arm64GuestEnv& env, Arm64CpuState& cpu, size_t max_steps) noex
     if (cpu.x[30] == 0) {
         cpu.x[30] = sentinel_lr;
     }
-    const uint64_t tramp_end = kTrampolineBaseVa + static_cast<uint64_t>(env.trampolines.size()) * 4ULL;
+    const uint64_t tramp_end = kTrampolineBaseVa + static_cast<uint64_t>(env.trampolines.size()) * 8ULL;
 
     auto valid_pc = [&](uint64_t va) -> bool {
         if (va >= env.base_va && va + 4 <= env.base_va + env.image_size) return true;
@@ -2117,10 +2260,10 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
     }
     state->env.guest_jni_env = jni_object;
     state->env.guest_java_vm = vm_object;
-    const uint64_t default_jni = add_guest_trampoline("__jni_Unimplemented");
     if (void* table = state->env.translate_ptr(jni_table, kJniFunctionCount * sizeof(uint64_t))) {
         auto* entries = static_cast<uint64_t*>(table);
-        std::fill(entries, entries + kJniFunctionCount, default_jni);
+        for (size_t i = 0; i < kJniFunctionCount; ++i)
+            entries[i] = add_guest_trampoline("__jni_Unimplemented_" + std::to_string(i));
         std::fill(entries, entries + 4, 0);
     }
     if (!state->env.write_mem(jni_object, sizeof(uint64_t), jni_table) ||
@@ -2137,13 +2280,22 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
     set_jni_slot(6, "__jni_FindClass");
     set_jni_slot(15, "__jni_ExceptionOccurred");
     set_jni_slot(17, "__jni_ExceptionClear");
+    set_jni_slot(19, "__jni_PushLocalFrame");
+    set_jni_slot(20, "__jni_PopLocalFrame");
     set_jni_slot(21, "__jni_NewGlobalRef");
     set_jni_slot(22, "__jni_DeleteGlobalRef");
     set_jni_slot(23, "__jni_DeleteLocalRef");
     set_jni_slot(33, "__jni_GetMethodID");
+    set_jni_slot(29, "__jni_NewObjectV");
+    set_jni_slot(31, "__jni_GetObjectClass");
+    set_jni_slot(35, "__jni_CallObjectMethodV");
+    set_jni_slot(142, "__jni_CallStaticVoidMethodV");
     set_jni_slot(113, "__jni_GetStaticMethodID");
+    set_jni_slot(144, "__jni_GetStaticFieldID");
+    set_jni_slot(145, "__jni_GetStaticObjectField");
     set_jni_slot(167, "__jni_NewStringUTF");
     set_jni_slot(169, "__jni_GetStringUTFChars");
+    set_jni_slot(168, "__jni_GetStringUTFLength");
     set_jni_slot(170, "__jni_ReleaseStringUTFChars");
     set_jni_slot(215, "__jni_RegisterNatives");
     set_jni_slot(216, "__jni_UnregisterNatives");
@@ -2447,7 +2599,7 @@ extern "C" int64_t na_native_call_arm64_jni(const char* class_name, const char* 
     na::arm64::Arm64CpuState cpu{};
     cpu.pc = address;
     cpu.x[0] = env.guest_jni_env;
-    cpu.x[1] = env.jni_ref_for_object(receiver);
+    cpu.x[1] = env.jni_ref_for_object(receiver, class_name);
     for (size_t i = 0; i < arg_count && i + 2 < 8; ++i) cpu.x[i + 2] = args[i];
     env.current_module = "Dalvik->ARM64 JNI";
     const uint64_t receiver_in = receiver;

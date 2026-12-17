@@ -6,8 +6,8 @@
 
 - APKM de entrada: `samples/com.kiloo.subwaysurf_3.73.0-99100_2arch_b1dfeca6e5db362ecbd669c0ca84afc1_apkmirror.com.apkm` (3.73.0, splits ARM64 e ARMv7, IL2CPP).
 - Executavel atual: `dist\Subway Surf.exe`.
-- Identificador: `2026.12.17-jni-localref-20`, exibido no titulo como `Subway Surf (3.73.0) Build (...)`.
-- Tamanho: 271,069,591 bytes. O pack substitui o EXE anterior; mantenha apenas a build mais recente em `dist`.
+- Identificador: `2026.12.17-libc-dlsym-27`, exibido no titulo como `Subway Surf (3.73.0) Build (...)`.
+- Tamanho: 271,086,255 bytes. O pack substitui o EXE anterior; mantenha apenas a build mais recente em `dist`.
 - Alvo do host: Windows x64 GNU com Dynarmic executando codigo ARM64 guest. O APKM local nao deve ser adicionado ao Git.
 
 ## O que funciona
@@ -24,6 +24,8 @@
 - `nativeRender` atinge a rotina de retencao de referencia no endereco guest `0x106a091d8`, mas o codigo tenta o par atomico em `0x8` com base nula. A tentativa termina no limite de 2,000,000 instrucoes.
 - A instrumentacao localizou tambem leituras guest invalidas em `0x28` durante a inicializacao Unity. Elas indicam objetos/estado nativos ainda ausentes ou incorretos; nao devem ser mascaradas como sucesso.
 - A chamada `newlocale` ocorre nesse caminho; um locale guest minimo foi incluido, mas nao mudou o ponto de falha.
+- A build 26 registrou `dlopen("libc.so", RTLD_NOLOAD)` retornando nulo. A build 27 passou a fornecer um handle guest para `libc.so`, roteia `dlsym` desse handle para trampolins ARM64 e corrige a validacao do intervalo dos trampolins (stride de 8 bytes). Isso e progresso na infraestrutura do loader, mas nao fez o menu aparecer.
+- A build 27 ainda nao foi confirmada visualmente como janela funcional: a execucao de diagnostico permanece sem menu e foi encerrada para evitar consumo excessivo de memoria. O ultimo bloqueio funcional segue sendo a inicializacao/renderizacao ARM64 do Unity; nao considerar a correcao do handle libc como prova de sucesso.
 - O suporte de EGL/GLES existente ainda nao esta integrado completamente ao caminho ARM64 guest. O runtime tambem precisa fornecer os objetos Android reais que Unity espera para superficie/janela e as chamadas JNI correspondentes.
 - A execucao de ARMv7 ainda nao existe; a build 3.73 usa o slice ARM64 disponivel, sem emulador.
 
