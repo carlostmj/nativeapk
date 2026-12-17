@@ -38,6 +38,12 @@ std::string normalize_asset_path(std::string_view path) {
     std::replace(normalized.begin(), normalized.end(), '\\', '/');
     if (const auto archive = normalized.find("!/"); archive != std::string::npos)
         normalized.erase(0, archive + 2);
+    // Unity often resolves APK asset paths against Android's app data directory
+    // before opening them through libc (for example .../assets/bin/Data/Managed).
+    // The virtual filesystem stores the corresponding APK entry without that
+    // device-specific prefix, so map the path back to its assets/ component.
+    if (const auto assets = normalized.find("/assets/"); assets != std::string::npos)
+        normalized.erase(0, assets + 1);
     while (!normalized.empty() && normalized.front() == '/') normalized.erase(0, 1);
     if (normalized.starts_with("assets/")) normalized.erase(0, 7);
     return normalized;

@@ -116,10 +116,12 @@ fn execute_vm_pipeline(
                 "/storage/emulated/0/Android/obb/{}/{}",
                 manifest.package_name, name
             );
+            let short_guest_path = format!("/obb/{name}");
             if std::env::var_os("NA_TRACE_NATIVE").is_some() {
                 eprintln!("[na-obb] mounted {} ({} bytes)", path.display(), bytes.len());
             }
             register_native_asset(&guest_path, &bytes);
+            register_native_asset(&short_guest_path, &bytes);
         }
     }
 

@@ -43,3 +43,6 @@ cmake -S native -B native/build -G Ninja
 cmake --build native/build
 ctest --test-dir native/build --output-on-failure
 ```
+## Subway Surfers
+
+- [Estado da execu??o e bloqueios atuais](docs/subway-surf-status.md)

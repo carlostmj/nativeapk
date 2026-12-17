@@ -417,11 +417,11 @@ void* impl_java_object_method_result(const std::string& name, void* receiver) no
     if (name == "getExternalFilesDir")
         return impl_new_file_path("/storage/emulated/0/Android/data/com.kiloo.subwaysurf/files");
     if (name == "getObbDir")
-        return impl_new_file_path("/storage/emulated/0/Android/obb/com.kiloo.subwaysurf");
+        return impl_new_file_path("/obb");
     if (name == "getObbDirs") {
         void* array = impl_new_object_array(1);
         if (array) impl_set_object_array_element(array, 0,
-            impl_new_file_path("/storage/emulated/0/Android/obb/com.kiloo.subwaysurf"));
+            impl_new_file_path("/obb"));
         return array;
     }
     return nullptr;
