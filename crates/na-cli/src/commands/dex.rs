@@ -69,7 +69,13 @@ pub fn execute(apk_path: &Path, run_vm: bool) -> Result<(), String> {
             #[cfg(target_arch = "x86")]
             let runtime_abi = AndroidAbi::X86;
             #[cfg(not(target_arch = "x86"))]
-            let runtime_abi = AndroidAbi::X86_64;
+            let runtime_abi = if meta.native_libs.contains_key(&AndroidAbi::X86_64) {
+                AndroidAbi::X86_64
+            } else if meta.native_libs.contains_key(&AndroidAbi::Arm64V8a) {
+                AndroidAbi::Arm64V8a
+            } else {
+                AndroidAbi::X86_64
+            };
             let libs: BTreeMap<String, Vec<u8>> =
                 read_apk_native_libs(apk_path, Some(&runtime_abi))
                     .unwrap_or_default()

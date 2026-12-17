@@ -78,6 +78,32 @@ typedef struct NaArm64ExecReport {
     uint64_t end_pc;
 } NaArm64ExecReport;
 
+typedef struct NaArm64LibraryInput {
+    const char* name;
+    const uint8_t* data;
+    size_t len;
+} NaArm64LibraryInput;
+
+typedef struct NaArm64GroupLoadReport {
+    uint32_t status;
+    uint32_t libraries_loaded;
+    uint32_t constructors_run;
+    uint32_t relocations_applied;
+    uint32_t unresolved_imports;
+    uint32_t unsupported_relocations;
+    uint64_t constructor_instructions;
+    uint32_t constructors_timed_out;
+    uint32_t jni_onload_called;
+    uint32_t jni_onload_succeeded;
+    uint32_t jni_onload_failed;
+    uint32_t native_methods_registered;
+    uint64_t jni_onload_instructions;
+    uint32_t jni_onload_timed_out;
+    uint32_t native_loader_called;
+    uint32_t native_loader_succeeded;
+    uint64_t native_loader_instructions;
+} NaArm64GroupLoadReport;
+
 typedef enum NaAudioBackend {
     NA_AUDIO_NONE = 0,
     NA_AUDIO_WIN32_WAVEOUT = 1,
@@ -213,6 +239,14 @@ NaArm64AnalysisReport na_native_inspect_arm64_elf(const uint8_t* data, size_t le
 NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, size_t len,
                                                 const char* symbol_name,
                                                 uint64_t arg0, uint64_t arg1);
+/** Loads ARM64 ELF libraries into one shared guest address space and runs their constructors. */
+NaArm64GroupLoadReport na_native_load_arm64_group(const NaArm64LibraryInput* libraries,
+                                                   size_t library_count,
+                                                   const char* initial_library_path);
+/** Calls a registered ARM64 guest JNI method using its shared guest runtime. */
+int64_t na_native_call_arm64_jni(const char* class_name, const char* method_name,
+                                 uint64_t receiver, const uint64_t* args,
+                                 size_t arg_count, uint64_t* steps_out);
 
 /** Executa `ANativeActivity_onCreate` (e opcionalmente o ciclo de vida inicial) em um módulo ELF64 carregado. */
 NaNativeActivityReport na_native_run_native_activity(uint32_t module_id, uint8_t run_full_lifecycle);

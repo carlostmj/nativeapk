@@ -4,9 +4,10 @@ use std::fmt;
 use na_dex::{DalvikValue, HostCallOutcome};
 
 use crate::ffi::{
-    call_jni_onload, find_elf_export, find_registered_native, invoke_java_i64_args,
-    load_elf_bytes, register_elf_library,
-    register_native_primitive_array, unregister_native_primitive_array, ElfStatus,
+    call_arm64_jni, call_jni_onload, find_elf_export, find_registered_native, invoke_java_i64_args,
+    inspect_elf_bytes, load_arm64_group, load_elf_bytes, register_elf_library,
+    register_native_primitive_array, unregister_native_primitive_array, ElfArch,
+    Arm64GroupLoadReport, ElfStatus,
 };
 
 /// Nível de log do `android.util.Log`.
@@ -103,6 +104,8 @@ pub struct FrameworkState {
     pub loaded_elf_modules: Vec<u32>,
     pub resolved_jni_exports: Vec<String>,
     available_native_libs: BTreeMap<String, Vec<u8>>,
+    arm64_guest_load_attempted: bool,
+    arm64_guest_load_report: Option<Arm64GroupLoadReport>,
     text_views: BTreeMap<u32, String>,
     string_builders: BTreeMap<u32, String>,
 }
@@ -117,9 +120,87 @@ impl FrameworkState {
         self.available_native_libs = libs;
     }
 
+    fn load_arm64_guest_group(&mut self, initial_library_path: &str) -> Option<Arm64GroupLoadReport> {
+        if let Some(report) = self.arm64_guest_load_report {
+            return Some(report);
+        }
+        if self.arm64_guest_load_attempted {
+            return None;
+        }
+        if !self.available_native_libs.values().any(|bytes| {
+            inspect_elf_bytes(bytes).arch == ElfArch::Aarch64
+        }) {
+            return None;
+        }
+        self.arm64_guest_load_attempted = true;
+        let report = load_arm64_group(&self.available_native_libs, initial_library_path);
+        self.arm64_guest_load_report = Some(report);
+        if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+            eprintln!(
+                "[na-arm64-linker] status={} libs={} constructors={} relocs={} unresolved_imports={} unsupported_relocations={} ctor_insns={} ctor_timeouts={} jni_onload={}/{} failed={} natives={} jni_insns={} jni_timeouts={} native_loader={}/{} loader_insns={}",
+                report.status,
+                report.libraries_loaded,
+                report.constructors_run,
+                report.relocations_applied,
+                report.unresolved_imports,
+                report.unsupported_relocations,
+                report.constructor_instructions,
+                report.constructors_timed_out,
+                report.jni_onload_succeeded,
+                report.jni_onload_called,
+                report.jni_onload_failed,
+                report.native_methods_registered,
+                report.jni_onload_instructions,
+                report.jni_onload_timed_out,
+                report.native_loader_succeeded,
+                report.native_loader_called,
+                report.native_loader_instructions,
+            );
+        }
+        self.logs.push(AndroidLogEntry {
+            level: if report.status == ElfStatus::Ok {
+                AndroidLogLevel::Info
+            } else {
+                AndroidLogLevel::Error
+            },
+            tag: "ARM64GuestLinker".into(),
+            message: format!(
+                "status={} libs={} constructors={} relocs={} imports_sem_stub={} relocs_unsupported={} ctor_insns={} ctor_timeouts={} JNI_OnLoad={}/{} falhas={} natives={} jni_insns={} jni_timeouts={} native_loader={}/{} loader_insns={}",
+                report.status,
+                report.libraries_loaded,
+                report.constructors_run,
+                report.relocations_applied,
+                report.unresolved_imports,
+                report.unsupported_relocations,
+                report.constructor_instructions,
+                report.constructors_timed_out,
+                report.jni_onload_succeeded,
+                report.jni_onload_called,
+                report.jni_onload_failed,
+                report.native_methods_registered,
+                report.jni_onload_instructions,
+                report.jni_onload_timed_out,
+                report.native_loader_succeeded,
+                report.native_loader_called,
+                report.native_loader_instructions,
+            ),
+        });
+        if report.status == ElfStatus::Ok && report.native_loader_succeeded != 0 {
+            self.loaded_libraries
+                .extend(self.available_native_libs.keys().cloned());
+        }
+        Some(report)
+    }
+
     pub fn load_unity_native_libraries(&mut self) -> bool {
         if self.loaded_libraries.iter().any(|name| name == "libunity.so") {
             return true;
+        }
+        if let Some(report) = self.load_arm64_guest_group("0/libmain.so") {
+            // The guest linker maps dependencies and runs ELF constructors, but
+            // Unity must not be told that System.load succeeded until JNI_OnLoad
+            // can receive a real guest JavaVM/JNIEnv.
+            return report.native_loader_succeeded != 0;
         }
         let mut names: Vec<String> = self.available_native_libs.keys().cloned().collect();
         let order = ["libjs.so", "libmain.so", "libmono.so", "libunity.so", "libadcolony.so"];
@@ -182,6 +263,32 @@ impl FrameworkState {
         mut arrays: Option<&mut BTreeMap<u32, Vec<DalvikValue>>>,
         is_static: bool,
     ) -> Option<(u32, u64, String, DalvikValue)> {
+        if self.arm64_guest_load_report.is_some() {
+            let (receiver, dex_args) = if is_static {
+                (0x1234u64, args)
+            } else {
+                let receiver = match args.first()? {
+                    DalvikValue::Object { id, .. } => *id as u64,
+                    _ => return None,
+                };
+                (receiver, &args[1..])
+            };
+            let native_args: Vec<u64> = dex_args.iter().map(|arg| match arg {
+                DalvikValue::Int(value) => *value as u64,
+                DalvikValue::Long(value) => *value as u64,
+                DalvikValue::Float(value) => value.to_bits() as u64,
+                DalvikValue::Object { id, .. } => *id as u64,
+                DalvikValue::String(_) | DalvikValue::Null | DalvikValue::Void => 0,
+            }).collect();
+            let internal_class = class_desc.strip_prefix('L').unwrap_or(class_desc)
+                .strip_suffix(';').unwrap_or(class_desc.strip_prefix('L').unwrap_or(class_desc));
+            if let Some((raw_ret, steps)) = call_arm64_jni(internal_class, method_name, receiver, &native_args) {
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-arm64-jni] Dalvik {class_desc}->{method_name} returned 0x{raw_ret:x} steps={steps}");
+                }
+                return Some((u32::MAX, 0, format!("ARM64:{internal_class}->{method_name}"), DalvikValue::Long(raw_ret)));
+            }
+        }
         if self.loaded_elf_modules.is_empty() && !self.available_native_libs.is_empty() {
             // Pré-carrega libs x86_64 conhecidas se o app chamar JNI nativo sem System.loadLibrary explícito
             let names: Vec<String> = self.available_native_libs.keys().cloned().collect();
@@ -492,6 +599,12 @@ impl FrameworkState {
                     format!("lib{base}.so")
                 };
                 if !raw.is_empty() {
+                    if self.available_native_libs.get(&so_name).is_some_and(|bytes| {
+                        inspect_elf_bytes(bytes).arch == ElfArch::Aarch64
+                    }) {
+                        let _ = self.load_arm64_guest_group(&raw);
+                        return HostCallOutcome::Handled(DalvikValue::Void);
+                    }
                     if !self.loaded_libraries.iter().any(|loaded| loaded == &so_name) {
                         if let Some(bytes) = self.available_native_libs.get(&so_name) {
                             let loaded = load_elf_bytes(bytes);

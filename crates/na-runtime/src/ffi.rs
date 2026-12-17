@@ -2,6 +2,7 @@
 
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
+use std::collections::BTreeMap;
 use std::os::raw::c_char;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +270,34 @@ struct NaArm64ExecReportRaw {
     end_pc: u64,
 }
 
+#[repr(C)]
+struct NaArm64LibraryInputRaw {
+    name: *const c_char,
+    data: *const u8,
+    len: usize,
+}
+
+#[repr(C)]
+struct NaArm64GroupLoadReportRaw {
+    status: u32,
+    libraries_loaded: u32,
+    constructors_run: u32,
+    relocations_applied: u32,
+    unresolved_imports: u32,
+    unsupported_relocations: u32,
+    constructor_instructions: u64,
+    constructors_timed_out: u32,
+    jni_onload_called: u32,
+    jni_onload_succeeded: u32,
+    jni_onload_failed: u32,
+    native_methods_registered: u32,
+    jni_onload_instructions: u64,
+    jni_onload_timed_out: u32,
+    native_loader_called: u32,
+    native_loader_succeeded: u32,
+    native_loader_instructions: u64,
+}
+
 extern "C" {
     fn na_native_get_info() -> NaNativeInfoRaw;
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
@@ -308,6 +337,15 @@ extern "C" {
         arg0: u64,
         arg1: u64,
     ) -> NaArm64ExecReportRaw;
+    fn na_native_load_arm64_group(
+        libraries: *const NaArm64LibraryInputRaw,
+        library_count: usize,
+        initial_library_path: *const c_char,
+    ) -> NaArm64GroupLoadReportRaw;
+    fn na_native_call_arm64_jni(
+        class_name: *const c_char, method_name: *const c_char, receiver: u64,
+        args: *const u64, arg_count: usize, steps_out: *mut u64,
+    ) -> i64;
     fn na_native_run_native_activity(
         module_id: u32,
         run_full_lifecycle: u8,
@@ -510,6 +548,27 @@ pub struct Arm64ExecReport {
     pub end_pc: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arm64GroupLoadReport {
+    pub status: ElfStatus,
+    pub libraries_loaded: u32,
+    pub constructors_run: u32,
+    pub relocations_applied: u32,
+    pub unresolved_imports: u32,
+    pub unsupported_relocations: u32,
+    pub constructor_instructions: u64,
+    pub constructors_timed_out: u32,
+    pub jni_onload_called: u32,
+    pub jni_onload_succeeded: u32,
+    pub jni_onload_failed: u32,
+    pub native_methods_registered: u32,
+    pub jni_onload_instructions: u64,
+    pub jni_onload_timed_out: u32,
+    pub native_loader_called: u32,
+    pub native_loader_succeeded: u32,
+    pub native_loader_instructions: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeActivityReport {
     pub status: NativeActivityStatus,
@@ -672,6 +731,91 @@ pub fn exec_arm64_export(
         extern_calls: raw.extern_calls,
         end_pc: raw.end_pc,
     }
+}
+
+pub fn load_arm64_group(
+    libraries: &BTreeMap<String, Vec<u8>>,
+    initial_library_path: &str,
+) -> Arm64GroupLoadReport {
+    let Ok(initial_path) = CString::new(initial_library_path) else {
+        return Arm64GroupLoadReport {
+            status: ElfStatus::InvalidBounds,
+            libraries_loaded: 0, constructors_run: 0, relocations_applied: 0,
+            unresolved_imports: 0, unsupported_relocations: 0,
+            constructor_instructions: 0, constructors_timed_out: 0,
+            jni_onload_called: 0, jni_onload_succeeded: 0, jni_onload_failed: 0,
+            native_methods_registered: 0, jni_onload_instructions: 0,
+            jni_onload_timed_out: 0, native_loader_called: 0,
+            native_loader_succeeded: 0, native_loader_instructions: 0,
+        };
+    };
+    let names: Vec<CString> = libraries
+        .keys()
+        .filter_map(|name| CString::new(name.as_str()).ok())
+        .collect();
+    if names.len() != libraries.len() {
+        return Arm64GroupLoadReport {
+            status: ElfStatus::InvalidBounds,
+            libraries_loaded: 0,
+            constructors_run: 0,
+            relocations_applied: 0,
+            unresolved_imports: 0,
+            unsupported_relocations: 0,
+            constructor_instructions: 0,
+            constructors_timed_out: 0,
+            jni_onload_called: 0,
+            jni_onload_succeeded: 0,
+            jni_onload_failed: 0,
+            native_methods_registered: 0,
+            jni_onload_instructions: 0,
+            jni_onload_timed_out: 0,
+            native_loader_called: 0,
+            native_loader_succeeded: 0,
+            native_loader_instructions: 0,
+        };
+    }
+    let inputs: Vec<NaArm64LibraryInputRaw> = libraries
+        .iter()
+        .zip(names.iter())
+        .map(|((_, bytes), name)| NaArm64LibraryInputRaw {
+            name: name.as_ptr(),
+            data: bytes.as_ptr(),
+            len: bytes.len(),
+        })
+        .collect();
+    let raw = unsafe {
+        na_native_load_arm64_group(inputs.as_ptr(), inputs.len(), initial_path.as_ptr())
+    };
+    Arm64GroupLoadReport {
+        status: ElfStatus::from_raw(raw.status),
+        libraries_loaded: raw.libraries_loaded,
+        constructors_run: raw.constructors_run,
+        relocations_applied: raw.relocations_applied,
+        unresolved_imports: raw.unresolved_imports,
+        unsupported_relocations: raw.unsupported_relocations,
+        constructor_instructions: raw.constructor_instructions,
+        constructors_timed_out: raw.constructors_timed_out,
+        jni_onload_called: raw.jni_onload_called,
+        jni_onload_succeeded: raw.jni_onload_succeeded,
+        jni_onload_failed: raw.jni_onload_failed,
+        native_methods_registered: raw.native_methods_registered,
+        jni_onload_instructions: raw.jni_onload_instructions,
+        jni_onload_timed_out: raw.jni_onload_timed_out,
+        native_loader_called: raw.native_loader_called,
+        native_loader_succeeded: raw.native_loader_succeeded,
+        native_loader_instructions: raw.native_loader_instructions,
+    }
+}
+
+pub fn call_arm64_jni(class_name: &str, method_name: &str, receiver: u64, args: &[u64]) -> Option<(i64, u64)> {
+    let class_name = CString::new(class_name).ok()?;
+    let method_name = CString::new(method_name).ok()?;
+    let mut steps = 0;
+    let value = unsafe {
+        na_native_call_arm64_jni(class_name.as_ptr(), method_name.as_ptr(), receiver,
+            args.as_ptr(), args.len(), &mut steps)
+    };
+    (steps > 0).then_some((value, steps))
 }
 
 pub fn gl_attach_window(hwnd: *mut c_void) -> bool {
