@@ -134,7 +134,7 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
             if (have_array && table_array >= 0x10000u)
                 for (uint32_t i = 0; i < 4; ++i) read_guest_u32(table_array + i * 4, &entries[i]);
             std::fprintf(stderr,
-                         "[na-metadata] table_slot=%08lx array=%08x entries=%08x,%08x,%08x,%08x\n",
+                         "[na-mono] lookup_slot=%08lx array=%08x entries=%08x,%08x,%08x,%08x\n",
                          static_cast<unsigned long>(table_slot), table_array,
                          entries[0], entries[1], entries[2], entries[3]);
 #endif
