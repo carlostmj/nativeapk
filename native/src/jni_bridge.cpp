@@ -525,10 +525,10 @@ NA_SYSV_ABI uint8_t jni_boolean_method(void*, void* object, void* method, ...) n
         std::fprintf(stderr, "[na-jni-method] boolean %s %s receiver=%p method=%p callsite=%p\n",
             name.c_str(), impl_method_signature(method).c_str(), object, method,
             __builtin_return_address(0));
+    if (name == "post" || name == "postDelayed") return 1;
     if (name == "isFinishing" || name == "isDestroyed" || name == "isChangingConfigurations"
         || name == "isInMultiWindowMode" || name == "isInPictureInPictureMode"
-        || name == "initializeGoogleAr" || name == "containsKey" || name == "getBoolean"
-        || name == "post" || name == "postDelayed") return 0;
+        || name == "initializeGoogleAr" || name == "containsKey" || name == "getBoolean") return 0;
     if (name == "hasWindowFocus" || name == "isShown" || name == "isAttachedToWindow") return 1;
     if (name == "hasNext") return impl_iterator_has_next(object);
     return 0;

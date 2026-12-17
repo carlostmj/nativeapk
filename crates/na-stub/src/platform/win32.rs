@@ -691,6 +691,15 @@ unsafe extern "system" fn wnd_proc(
 unsafe fn paint_window(hwnd: HWND) -> LRESULT {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+    // OpenGL/Unity owns the client area in this mode. Painting the diagnostic
+    // card here covers the game's framebuffer whenever Windows restores or
+    // resizes the window, making the app look as if it changed screens.
+    if !ptr.is_null() && (*ptr).render_mode == StubRenderMode::OpenGlSurface {
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
 
@@ -710,7 +719,6 @@ unsafe fn paint_window(hwnd: HWND) -> LRESULT {
 
     SetBkMode(hdc, TRANSPARENT);
 
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
     if !ptr.is_null() {
         draw_manifest_card(hdc, &*ptr, &card_rect);
     }
