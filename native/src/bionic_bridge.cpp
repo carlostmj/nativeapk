@@ -546,6 +546,23 @@ NA_SYSV_ABI int shim_mprotect(void* address, size_t length, int prot) {
 NA_SYSV_ABI int shim_vsnprintf(char* buf, size_t sz, const char* fmt, va_list ap) {
     return std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
 }
+NA_SYSV_ABI int shim_snprintf(char* buf, size_t sz, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int result = std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
+    va_end(ap);
+    return result;
+}
+NA_SYSV_ABI int shim_vsprintf(char* buf, const char* fmt, va_list ap) {
+    return std::vsprintf(buf, fmt ? fmt : "", ap);
+}
+NA_SYSV_ABI int shim_sprintf(char* buf, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int result = std::vsprintf(buf, fmt ? fmt : "", ap);
+    va_end(ap);
+    return result;
+}
 NA_SYSV_ABI void* shim_fopen(const char* path, const char* mode) {
     if (!path || !mode) return nullptr;
     std::vector<uint8_t> bytes;
@@ -987,6 +1004,9 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("mprotect", &shim_mprotect, Memory),
 #endif
     SYM_ENTRY("vsnprintf", &shim_vsnprintf, Io),
+    SYM_ENTRY("snprintf", &shim_snprintf, Io),
+    SYM_ENTRY("vsprintf", &shim_vsprintf, Io),
+    SYM_ENTRY("sprintf", &shim_sprintf, Io),
     SYM_ENTRY("fopen", &shim_fopen, Io),
     SYM_ENTRY("fread", &shim_fread, Io),
     SYM_ENTRY("fclose", &shim_fclose, Io),
