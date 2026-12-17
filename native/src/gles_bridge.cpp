@@ -95,6 +95,8 @@ ActiveWin32Surface g_surface;
 
 NA_SYSV_ABI void shim_gl_clear_color(float r, float g, float b, float a) {
 #if defined(_WIN32)
+    static int traced = 0;
+    if (traced++ == 0 && std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-gles] glClearColor\n");
     glClearColor(r, g, b, a);
 #else
     (void)r; (void)g; (void)b; (void)a;
@@ -103,6 +105,8 @@ NA_SYSV_ABI void shim_gl_clear_color(float r, float g, float b, float a) {
 
 NA_SYSV_ABI void shim_gl_clear(uint32_t mask) {
 #if defined(_WIN32)
+    static int traced = 0;
+    if (traced++ == 0 && std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-gles] glClear mask=0x%x\n", mask);
     glClear(mask);
 #else
     (void)mask;
@@ -169,6 +173,8 @@ NA_SYSV_ABI void shim_gl_get_integerv(uint32_t pname, int32_t* params) {
 
 NA_SYSV_ABI void shim_gl_draw_arrays(uint32_t mode, int32_t first, int32_t count) {
 #if defined(_WIN32)
+    static int traced = 0;
+    if (traced++ == 0 && std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-gles] glDrawArrays\n");
     glDrawArrays(mode, first, count);
 #else
     (void)mode; (void)first; (void)count;
@@ -237,6 +243,8 @@ FnPtr load_wgl_proc(const char* name) noexcept {
 
 NA_SYSV_ABI uint32_t shim_gl_create_shader(uint32_t type) {
 #if defined(_WIN32)
+    static int traced = 0;
+    if (traced++ == 0 && std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-gles] glCreateShader type=0x%x\n", type);
     using Fn = uint32_t(WINAPI*)(uint32_t);
     if (auto fn = load_wgl_proc<Fn>("glCreateShader")) return fn(type);
 #endif
@@ -291,6 +299,8 @@ NA_SYSV_ABI void shim_gl_link_program(uint32_t program) {
 
 NA_SYSV_ABI void shim_gl_use_program(uint32_t program) {
 #if defined(_WIN32)
+    static int traced = 0;
+    if (traced++ == 0 && std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-gles] glUseProgram\n");
     using Fn = void(WINAPI*)(uint32_t);
     if (auto fn = load_wgl_proc<Fn>("glUseProgram")) fn(program);
 #else
@@ -403,7 +413,10 @@ void trace_egl(const char* name) noexcept {
     if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-egl] %s\n", name);
 }
 
-NA_SYSV_ABI void* shim_egl_get_display(void*) { return reinterpret_cast<void*>(1); }
+NA_SYSV_ABI void* shim_egl_get_display(void*) {
+    trace_egl("eglGetDisplay");
+    return reinterpret_cast<void*>(1);
+}
 NA_SYSV_ABI uint32_t shim_egl_initialize(void*, int32_t* maj, int32_t* min) {
     trace_egl("eglInitialize");
     if (maj) *maj = 1;
@@ -459,6 +472,7 @@ NA_SYSV_ABI uint32_t shim_egl_swap_buffers(void*, void*) {
     return 1;
 }
 NA_SYSV_ABI void* shim_egl_get_proc_address(const char* name) {
+    trace_egl("eglGetProcAddress");
 #if defined(_WIN32)
     if (name) {
         if (void* shim = na::gles::resolve_gles_symbol(name)) return shim;

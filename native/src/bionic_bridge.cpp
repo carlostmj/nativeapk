@@ -5,6 +5,7 @@
 #include "na_native.h"
 
 #include <cerrno>
+#include <csignal>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -52,6 +53,23 @@ int g_dummy_errno = 0;
 uint32_t g_android_page_size = 4096;
 uintptr_t g_stack_chk_guard = static_cast<uintptr_t>(0x5a17c0deu);
 std::atomic<uint32_t> g_next_pthread_key{1};
+std::atomic<uintptr_t> g_last_guest_mutex{0};
+std::atomic<uintptr_t> g_last_host_mutex{0};
+std::atomic<uintptr_t> g_last_host_critical_section{0};
+std::atomic<uintptr_t> g_last_mutex_caller{0};
+std::atomic<uintptr_t> g_last_stack_low{0};
+std::atomic<uintptr_t> g_last_stack_high{0};
+void trace_guest_ebx(const char* name, const void* caller) noexcept {
+    if (!std::getenv("NA_TRACE_NATIVE")) return;
+#if defined(_WIN32) && defined(__i386__)
+    uintptr_t ebx = 0;
+    __asm__ volatile("movl %%ebx, %0" : "=r"(ebx));
+    std::fprintf(stderr, "[na-abi] %s ebx=%08lx caller=%p\n", name,
+                 static_cast<unsigned long>(ebx), caller);
+#else
+    (void)name; (void)caller;
+#endif
+}
 thread_local std::unordered_map<uint32_t, void*> g_pthread_values;
 using PthreadKeyDestructor = void(NA_SYSV_ABI*)(void*);
 std::mutex g_pthread_key_destructors_mutex;
@@ -69,7 +87,7 @@ std::mutex g_guest_cxa_guard_mutex;
 std::unordered_map<uint64_t*, std::unique_ptr<GuestCxaGuard>> g_guest_cxa_guards;
 std::mutex g_guest_threads_mutex;
 std::unordered_map<DWORD, HANDLE> g_guest_thread_handles;
-struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; std::string path; };
+struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; std::string path; int flags = 0; };
 std::mutex g_guest_files_mutex;
 std::unordered_map<int, GuestFile> g_guest_files;
 std::vector<int> g_free_guest_fds;
@@ -240,7 +258,7 @@ NA_SYSV_ABI int shim_open(const char* path, int flags, ...) {
                 fd = g_next_guest_fd++;
             }
             if (fd < 0) { g_dummy_errno = 24; return -1; }
-            g_guest_files.emplace(fd, GuestFile{std::move(bytes), 0, path ? path : ""});
+            g_guest_files.emplace(fd, GuestFile{std::move(bytes), 0, path ? path : "", flags});
             if (std::getenv("NA_TRACE_NATIVE"))
                 std::fprintf(stderr, "[na-vfs] open asset %s -> fd=%d\n", path, fd);
             return fd;
@@ -308,6 +326,46 @@ NA_SYSV_ABI int32_t shim_close(int fd) {
 #else
     return -1;
 #endif
+}
+
+NA_SYSV_ABI int shim_fcntl(int fd, int command, ...) {
+    constexpr int kGetFd = 1;
+    constexpr int kSetFd = 2;
+    constexpr int kGetFl = 3;
+    constexpr int kSetFl = 4;
+    int access_mode = 0;
+    bool valid = false;
+    if (fd >= 0 && fd <= 2) {
+        valid = true;
+        access_mode = fd == 0 ? 0 : 1; // stdin is read-only; stdout/stderr are write-only.
+    } else {
+        std::lock_guard lock(g_guest_files_mutex);
+        const auto it = g_guest_files.find(fd);
+        if (it != g_guest_files.end()) {
+            valid = true;
+            access_mode = it->second.flags & 3; // Android O_ACCMODE.
+        }
+    }
+    if (!valid) {
+        g_dummy_errno = 9; // EBADF
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-fcntl] fd=%d command=%d -> EBADF\n", fd, command);
+        return -1;
+    }
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        static std::atomic<int> trace_count{0};
+        if (trace_count.fetch_add(1) < 32)
+            std::fprintf(stderr, "[na-fcntl] fd=%d command=%d access=%d\n", fd, command, access_mode);
+    }
+    switch (command) {
+    case kGetFl: return access_mode;
+    case kGetFd: return 0;
+    case kSetFl:
+    case kSetFd: return 0;
+    default:
+        g_dummy_errno = 22; // EINVAL
+        return -1;
+    }
 }
 
 NA_SYSV_ABI int64_t shim_lseek64(int fd, int64_t offset, int origin) {
@@ -501,6 +559,14 @@ NA_SYSV_ABI void* shim_operator_new(size_t size) { return std::malloc(size ? siz
 NA_SYSV_ABI void* shim_operator_new_array(size_t size) { return std::malloc(size ? size : 1); }
 NA_SYSV_ABI void shim_operator_delete(void* ptr) { shim_free(ptr); }
 NA_SYSV_ABI void shim_abort() { std::abort(); }
+NA_SYSV_ABI int shim_raise(int signal) {
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-native] raise signal=%d caller=%p\n", signal, __builtin_return_address(0));
+    // Diagnostic escape hatch used only to learn whether Mono can continue
+    // after its stack-bound assertion; never enabled in normal builds.
+    if (signal == 11 && std::getenv("NA_IGNORE_MONO_ASSERTIONS")) return 0;
+    return std::raise(signal);
+}
 NA_SYSV_ABI int* shim_errno() { return &g_dummy_errno; }
 NA_SYSV_ABI void shim_stack_chk_fail() { std::abort(); }
 NA_SYSV_ABI const char* shim_getenv(const char* name) {
@@ -667,6 +733,13 @@ NA_SYSV_ABI long shim_sysconf(int name) {
         return 1024;
     }
     return -1;
+}
+NA_SYSV_ABI int shim_getdtablesize() {
+    // Android's normal per-process descriptor ceiling is enough for the
+    // virtual APK file table and keeps Mono's Win32-handle reservation valid.
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-native] getdtablesize -> %d\n", kGuestFdLimit);
+    return kGuestFdLimit;
 }
 struct GuestTimeval32 { int32_t seconds; int32_t microseconds; };
 struct GuestTimespec32 { int32_t seconds; int32_t nanoseconds; };
@@ -889,6 +962,16 @@ NA_SYSV_ABI size_t shim_fread(void* ptr, size_t size, size_t nmemb, void* stream
 NA_SYSV_ABI int shim_fclose(void* stream) {
     return stream ? std::fclose(static_cast<std::FILE*>(stream)) : -1;
 }
+NA_SYSV_ABI int shim_fflush(void* stream) {
+    // Bionic FILE objects embedded in an ELF are not compatible with the
+    // Windows CRT's FILE layout.  Native Android libraries often flush the
+    // built-in stdout/stderr objects during startup; handing those pointers
+    // to msvcrt makes it treat guest memory as a Windows critical section.
+    if (!stream) return std::fflush(nullptr);
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-stdio] ignored guest fflush stream=%p\n", stream);
+    return 0;
+}
 NA_SYSV_ABI int shim_inflate_init2(z_streamp stream, int window_bits,
                                    const char* version, int stream_size) {
     return ::inflateInit2_(stream, window_bits, version, stream_size);
@@ -916,22 +999,56 @@ NA_SYSV_ABI int shim_system_property_get(const char* name, char* value) {
 }
 
 NA_SYSV_ABI int shim_android_log_write(int prio, const char* tag, const char* text) {
+    if (text && std::strstr(text, "Assertion at threads.c") && std::getenv("NA_TRACE_NATIVE")) {
+        std::fprintf(stderr, "[na-thread] assertion caller=%p frame=%p last_stack=%p..%p\n",
+                     __builtin_return_address(0), __builtin_frame_address(0),
+                     reinterpret_cast<void*>(g_last_stack_low.load(std::memory_order_relaxed)),
+                     reinterpret_cast<void*>(g_last_stack_high.load(std::memory_order_relaxed)));
+    }
     std::fprintf(stderr, "[AndroidLog/%d][%s] %s\n", prio, tag ? tag : "?", text ? text : "");
     return 0;
 }
 
-NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fmt) {
-    // Android's variadic format arguments use the guest SysV ABI's va_list
-    // layout, which Clang for Windows cannot consume from a host C++ function.
-    // Preserve the message text without interpreting guest varargs.
-    return shim_android_log_write(prio, tag, fmt);
+NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fmt, ...) {
+    char message[4096]{};
+    va_list ap;
+    va_start(ap, fmt);
+    const int result = std::vsnprintf(message, sizeof(message), fmt ? fmt : "", ap);
+    va_end(ap);
+    shim_android_log_write(prio, tag, message);
+    return result;
 }
 
-NA_SYSV_ABI void* shim_dlopen(const char* name, int) { return na_native_dlopen(name); }
+constexpr uintptr_t kEglLibraryHandle = 0xE610;
+constexpr uintptr_t kGlesLibraryHandle = 0xE620;
+
+NA_SYSV_ABI void* shim_dlopen(const char* name, int) {
+    if (!name) return nullptr;
+    const std::string_view library(name);
+    if (library == "libEGL.so" || library.ends_with("/libEGL.so")) {
+        if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-jni] dlopen libEGL.so -> native EGL bridge\n");
+        return reinterpret_cast<void*>(kEglLibraryHandle);
+    }
+    if (library == "libGLESv2.so" || library.ends_with("/libGLESv2.so")) {
+        if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-jni] dlopen libGLESv2.so -> native GLES bridge\n");
+        return reinterpret_cast<void*>(kGlesLibraryHandle);
+    }
+    return na_native_dlopen(name);
+}
 NA_SYSV_ABI void* shim_dlsym(void* handle, const char* name) {
     if (!name) return nullptr;
-    if (handle)
-        return reinterpret_cast<void*>(na_native_dlsym(handle, name));
+    const auto handle_value = reinterpret_cast<uintptr_t>(handle);
+    if (handle_value == kEglLibraryHandle || handle_value == kGlesLibraryHandle) {
+        const auto resolved = na::bionic::resolve_symbol(name);
+        if (resolved.category != na::bionic::SymbolCategory::FallbackStub)
+            return resolved.address;
+        return nullptr;
+    }
+    if (handle) {
+        if (const auto address = na_native_dlsym(handle, name))
+            return reinterpret_cast<void*>(address);
+        return nullptr;
+    }
     return na::bionic::resolve_symbol(name).address;
 }
 NA_SYSV_ABI int shim_dlclose(void*) { return 0; }
@@ -1027,9 +1144,12 @@ NA_SYSV_ABI int shim_pthread_detach(void* thread) {
 }
 NA_SYSV_ABI int shim_pthread_equal(void* a, void* b) { return a == b; }
 NA_SYSV_ABI void* shim_pthread_self() {
+    trace_guest_ebx("self enter", __builtin_return_address(0));
     std::lock_guard lock(g_guest_threads_mutex);
     const auto it = g_guest_thread_handles.find(::GetCurrentThreadId());
-    return it == g_guest_thread_handles.end() ? ::GetCurrentThread() : it->second;
+    void* result = it == g_guest_thread_handles.end() ? ::GetCurrentThread() : it->second;
+    trace_guest_ebx("self exit", __builtin_return_address(0));
+    return result;
 }
 #else
 NA_SYSV_ABI int shim_pthread_create(void**, const void*, void* (*)(void*), void*) { return ENOSYS; }
@@ -1040,40 +1160,71 @@ NA_SYSV_ABI void* shim_pthread_self() { return nullptr; }
 #endif
 
 NA_SYSV_ABI int shim_pthread_attr_init(void* attr) {
+    trace_guest_ebx("attr_init enter", __builtin_return_address(0));
     if (!attr) return 22;
     std::memset(attr, 0, 36);
     std::lock_guard lock(g_guest_thread_attrs_mutex);
     g_guest_thread_stacks.erase(attr);
+    trace_guest_ebx("attr_init exit", __builtin_return_address(0));
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_attr_destroy(void* attr) {
+    trace_guest_ebx("attr_destroy enter", __builtin_return_address(0));
     if (attr) {
         std::lock_guard lock(g_guest_thread_attrs_mutex);
         g_guest_thread_stacks.erase(attr);
     }
+    trace_guest_ebx("attr_destroy exit", __builtin_return_address(0));
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_attr_setdetachstate(void*, int) { return 0; }
 NA_SYSV_ABI int shim_pthread_attr_getdetachstate(const void*, int* state) { if (state) *state = 0; return state ? 0 : 22; }
 NA_SYSV_ABI int shim_pthread_attr_setstacksize(void*, size_t) { return 0; }
 NA_SYSV_ABI int shim_pthread_attr_setschedparam(void*, const void*) { return 0; }
-NA_SYSV_ABI int shim_pthread_getattr_np(void*, void* attr) {
+NA_SYSV_ABI int shim_pthread_getattr_np(void* thread, void* attr) {
+    trace_guest_ebx("getattr enter", __builtin_return_address(0));
     if (!attr) return 22;
 #if defined(_WIN32)
     ULONG_PTR low = 0, high = 0;
-    using GetStackLimitsFn = void(WINAPI*)(ULONG_PTR*, ULONG_PTR*);
-    const auto get_stack_limits = reinterpret_cast<GetStackLimitsFn>(
-        ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "GetCurrentThreadStackLimits"));
-    if (!get_stack_limits) return 38;
-    get_stack_limits(&low, &high);
+    HANDLE target = static_cast<HANDLE>(thread);
+    if (!target) return 22;
+    if (target == ::GetCurrentThread() || ::GetThreadId(target) == ::GetCurrentThreadId()) {
+        using GetStackLimitsFn = void(WINAPI*)(ULONG_PTR*, ULONG_PTR*);
+        const auto get_stack_limits = reinterpret_cast<GetStackLimitsFn>(
+            ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "GetCurrentThreadStackLimits"));
+        if (!get_stack_limits) return 38;
+        get_stack_limits(&low, &high);
+    } else {
+        struct ThreadBasicInformationLocal {
+            LONG exit_status;
+            void* teb_base;
+            struct { ULONG_PTR process; ULONG_PTR thread; } client_id;
+            ULONG_PTR affinity_mask;
+            LONG priority;
+            LONG base_priority;
+        } info{};
+        using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+        const auto query_thread = reinterpret_cast<NtQueryInformationThreadFn>(
+            ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+        ULONG returned = 0;
+        if (!query_thread || query_thread(target, 0, &info, sizeof(info), &returned) < 0 || !info.teb_base)
+            return 22;
+        const auto* tib = static_cast<const ULONG_PTR*>(info.teb_base);
+        high = tib[1]; // NT_TIB.StackBase
+        low = tib[2];  // NT_TIB.StackLimit
+    }
     if (low == 0 || high <= low) return 22;
+    g_last_stack_low.store(low, std::memory_order_relaxed);
+    g_last_stack_high.store(high, std::memory_order_relaxed);
     {
         std::lock_guard lock(g_guest_thread_attrs_mutex);
         g_guest_thread_stacks[attr] = {reinterpret_cast<void*>(low), static_cast<size_t>(high - low)};
     }
     if (std::getenv("NA_TRACE_NATIVE"))
-        std::fprintf(stderr, "[na-thread] pthread_getattr_np stack=%p..%p attr=%p\n",
-                     reinterpret_cast<void*>(low), reinterpret_cast<void*>(high), attr);
+        std::fprintf(stderr, "[na-thread] pthread_getattr_np thread=%p stack=%p..%p attr=%p current=%p\n",
+                     thread, reinterpret_cast<void*>(low), reinterpret_cast<void*>(high), attr,
+                     __builtin_frame_address(0));
+    trace_guest_ebx("getattr exit", __builtin_return_address(0));
     return 0;
 #else
     return ENOSYS;
@@ -1110,6 +1261,12 @@ NA_SYSV_ABI int shim_pthread_mutex_init(void* mutex, const void*) {
 NA_SYSV_ABI int shim_pthread_mutex_lock(void* mutex) {
     auto* value = guest_sync_object<GuestMutex>(mutex);
     if (!value) return 22;
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        g_last_guest_mutex.store(reinterpret_cast<uintptr_t>(mutex), std::memory_order_relaxed);
+        g_last_host_mutex.store(reinterpret_cast<uintptr_t>(value), std::memory_order_relaxed);
+        g_last_host_critical_section.store(reinterpret_cast<uintptr_t>(&value->lock), std::memory_order_relaxed);
+        g_last_mutex_caller.store(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), std::memory_order_relaxed);
+    }
     ::EnterCriticalSection(&value->lock);
     return 0;
 }
@@ -1177,12 +1334,25 @@ NA_SYSV_ABI int shim_pthread_mutexattr_destroy(void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_mutexattr_settype(void*, int) { return 0; }
 NA_SYSV_ABI int shim_pthread_exit(void* result) { ::ExitThread(static_cast<DWORD>(reinterpret_cast<uintptr_t>(result))); return 0; }
 NA_SYSV_ABI int shim_pthread_attr_getstack(const void* attr, void** address, size_t* size) {
+    trace_guest_ebx("getstack enter", __builtin_return_address(0));
     if (!attr || !address || !size) return 22;
+    if (std::getenv("NA_UNKNOWN_STACK_BOUNDS")) {
+        *address = nullptr;
+        *size = 0;
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-thread] pthread_attr_getstack reporting unknown bounds attr=%p\n", attr);
+        trace_guest_ebx("getstack exit", __builtin_return_address(0));
+        return 0;
+    }
     std::lock_guard lock(g_guest_thread_attrs_mutex);
     const auto it = g_guest_thread_stacks.find(attr);
     if (it == g_guest_thread_stacks.end()) return 22;
     *address = it->second.first;
     *size = it->second.second;
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-thread] pthread_attr_getstack attr=%p out_addr=%p out_size=%p stack=%p size=0x%zx current=%p\n",
+                     attr, address, size, *address, *size, __builtin_frame_address(0));
+    trace_guest_ebx("getstack exit", __builtin_return_address(0));
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_kill(void*, int) { return 0; }
@@ -1436,6 +1606,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("_ZdlPv", &shim_operator_delete, CxxAbi),
     SYM_ENTRY("_ZdaPv", &shim_operator_delete, CxxAbi),
     SYM_ENTRY("abort", &shim_abort, Memory),
+    SYM_ENTRY("raise", &shim_raise, Memory),
     SYM_ENTRY("__errno", &shim_errno, Memory),
     SYM_ENTRY("__page_size", &g_android_page_size, Memory),
     SYM_ENTRY("__stack_chk_guard", &g_stack_chk_guard, Memory),
@@ -1470,6 +1641,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("puts", &shim_puts, Io),
     SYM_ENTRY("atoi", &shim_atoi, Io),
     SYM_ENTRY("sysconf", &shim_sysconf, Io),
+    SYM_ENTRY("getdtablesize", &shim_getdtablesize, Io),
     SYM_ENTRY("gettimeofday", &shim_gettimeofday, Io),
     SYM_ENTRY("clock_gettime", &shim_clock_gettime, Io),
     SYM_ENTRY("time", &shim_time, Io),
@@ -1481,6 +1653,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("open", &shim_open, Io),
     SYM_ENTRY("open64", &shim_open, Io),
     SYM_ENTRY("__open_2", &shim_open, Io),
+    SYM_ENTRY("fcntl", &shim_fcntl, Io),
     SYM_ENTRY("read", &shim_read, Io),
     SYM_ENTRY("close", &shim_close, Io),
     SYM_ENTRY("lseek", &shim_lseek, Io),
@@ -1508,6 +1681,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("fopen", &shim_fopen, Io),
     SYM_ENTRY("fread", &shim_fread, Io),
     SYM_ENTRY("fclose", &shim_fclose, Io),
+    SYM_ENTRY("fflush", &shim_fflush, Io),
     SYM_ENTRY("fseek", &shim_fseek, Io),
     SYM_ENTRY("ftell", &shim_ftell, Io),
     SYM_ENTRY("inflateInit2_", &shim_inflate_init2, Io),
@@ -1599,6 +1773,16 @@ const SymbolEntry kBuiltinSymbols[] = {
 #undef SYM_ENTRY
 
 } // namespace
+
+extern "C" void na_native_trace_last_sync_lock() noexcept {
+    if (!std::getenv("NA_TRACE_NATIVE")) return;
+    std::fprintf(stderr,
+                 "[na-sync] last lock guest=%p host=%p critical_section=%p caller=%p\n",
+                 reinterpret_cast<void*>(g_last_guest_mutex.load(std::memory_order_relaxed)),
+                 reinterpret_cast<void*>(g_last_host_mutex.load(std::memory_order_relaxed)),
+                 reinterpret_cast<void*>(g_last_host_critical_section.load(std::memory_order_relaxed)),
+                 reinterpret_cast<void*>(g_last_mutex_caller.load(std::memory_order_relaxed)));
+}
 
 namespace na::bionic {
 

@@ -12,6 +12,7 @@
 
 extern "C" void* na_native_dlopen(const char* library_name);
 extern "C" void na_native_trace_guest_address(uint64_t address);
+extern "C" void na_native_trace_last_sync_lock() noexcept;
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -109,12 +110,23 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
         const uintptr_t pc = info->ContextRecord ? info->ContextRecord->Rip : 0;
 #endif
         std::fprintf(stderr, "[na-native] access violation at pc=0x%zx address=0x%zx\n", pc, fault);
+        na_native_trace_last_sync_lock();
         HMODULE fault_module = nullptr;
         if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                  reinterpret_cast<LPCWSTR>(pc), &fault_module)) {
             wchar_t module_path[MAX_PATH]{};
             ::GetModuleFileNameW(fault_module, module_path, MAX_PATH);
             std::fwprintf(stderr, L"[na-native] fault module=%ls base=%p\n", module_path, fault_module);
+        }
+        MEMORY_BASIC_INFORMATION fault_region{};
+        if (fault && ::VirtualQuery(reinterpret_cast<const void*>(fault), &fault_region,
+                                    sizeof(fault_region)) == sizeof(fault_region)) {
+            std::fprintf(stderr,
+                         "[na-native] fault memory base=%p size=0x%zx state=0x%lx protect=0x%lx type=0x%lx\n",
+                         fault_region.BaseAddress, static_cast<size_t>(fault_region.RegionSize),
+                         static_cast<unsigned long>(fault_region.State),
+                         static_cast<unsigned long>(fault_region.Protect),
+                         static_cast<unsigned long>(fault_region.Type));
         }
         if (info->ContextRecord) {
 #if defined(_M_IX86) || defined(__i386__)

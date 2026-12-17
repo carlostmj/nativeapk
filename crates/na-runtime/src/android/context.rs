@@ -13,6 +13,8 @@ pub enum ContextClass {
     Bundle,
     Window,
     WindowManager,
+    WindowMetrics,
+    Rect,
     Display,
     DisplayMetrics,
     Resources,
@@ -55,6 +57,8 @@ impl ContextClass {
             "Landroid/os/Bundle;" | "Landroid/os/BaseBundle;" => Self::Bundle,
             "Landroid/view/Window;" => Self::Window,
             "Landroid/view/WindowManager;" => Self::WindowManager,
+            "Landroid/view/WindowMetrics;" => Self::WindowMetrics,
+            "Landroid/graphics/Rect;" => Self::Rect,
             "Landroid/view/Display;" => Self::Display,
             "Landroid/util/DisplayMetrics;" => Self::DisplayMetrics,
             "Landroid/content/res/Resources;" => Self::Resources,
@@ -161,7 +165,24 @@ impl ContextState {
             ContextClass::Window => HostCallOutcome::Handled(DalvikValue::Void),
             ContextClass::WindowManager => match method_name {
                 "getDefaultDisplay" => obj("Landroid/view/Display;", 2003),
+                "getMaximumWindowMetrics" | "getCurrentWindowMetrics" => {
+                    obj("Landroid/view/WindowMetrics;", 2019)
+                }
                 _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
+            ContextClass::WindowMetrics => match method_name {
+                "getBounds" => obj("Landroid/graphics/Rect;", 2022),
+                "getDensity" => HostCallOutcome::Handled(DalvikValue::Float(1.0)),
+                _ => HostCallOutcome::Handled(DalvikValue::Void),
+            },
+            ContextClass::Rect => match method_name {
+                "width" => HostCallOutcome::Handled(DalvikValue::Int(1280)),
+                "height" => HostCallOutcome::Handled(DalvikValue::Int(720)),
+                "isEmpty" => HostCallOutcome::Handled(DalvikValue::Int(0)),
+                "toString" => HostCallOutcome::Handled(DalvikValue::String(
+                    "Rect(0, 0 - 1280, 720)".into(),
+                )),
+                _ => HostCallOutcome::Handled(DalvikValue::Int(0)),
             },
             ContextClass::Display => match method_name {
                 "getWidth" => HostCallOutcome::Handled(DalvikValue::Int(1280)),

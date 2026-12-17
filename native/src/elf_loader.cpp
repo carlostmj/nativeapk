@@ -434,6 +434,10 @@ NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
         if (sym.st_shndx != 0) return static_cast<uint32_t>(load_bias + sym.st_value);
         if (sym.st_name >= dm.strsz) return 0;
         const auto resolved = na::bionic::resolve_symbol(strs + sym.st_name);
+        if (std::getenv("NA_TRACE_NATIVE") && std::strcmp(strs + sym.st_name, "pthread_mutex_lock") == 0) {
+            std::fprintf(stderr, "[na-native] resolve pthread_mutex_lock -> %p category=%u\n",
+                         resolved.address, static_cast<unsigned>(resolved.category));
+        }
         if (resolved.category == na::bionic::SymbolCategory::FallbackStub) {
             ++rep.stubbed_symbols;
             if (std::getenv("NA_TRACE_NATIVE")) {

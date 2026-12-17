@@ -17,6 +17,7 @@ pub use inspector::{
     read_apk_dex_blobs, read_apk_dex_blobs_from_bytes, read_apk_icon_from_bytes,
     read_apk_native_libs, read_apk_native_libs_from_bytes, ApkEntryKind, ApkMetadata,
 };
+pub use inspector::{normalize_apkm_bytes, inspect_normalized_apk_bytes};
 pub use string_pool::ResChunkType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

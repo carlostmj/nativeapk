@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use na_apk::inspect_apk_bytes;
+use na_apk::{inspect_normalized_apk_bytes, normalize_apkm_bytes};
 
 use crate::error::PackError;
 use crate::manifest::StubManifest;
@@ -74,8 +74,9 @@ pub fn pack_apk_to_executable(
     stub_exe_path: impl AsRef<Path>,
     output_exe_path: impl AsRef<Path>,
 ) -> Result<PackResult, PackError> {
-    let apk_bytes = fs::read(apk_path.as_ref())?;
-    let meta = inspect_apk_bytes(&apk_bytes)?;
+    let raw_bytes = fs::read(apk_path.as_ref())?;
+    let apk_bytes = normalize_apkm_bytes(&raw_bytes)?;
+    let meta = inspect_normalized_apk_bytes(apk_bytes.as_ref())?;
     let manifest = StubManifest::from_apk(&meta);
     let meta_bytes = manifest.encode();
 
@@ -89,7 +90,7 @@ pub fn pack_apk_to_executable(
     fs::copy(stub_exe_path.as_ref(), &out_path)?;
     let mut out_file = fs::OpenOptions::new().append(true).open(&out_path)?;
     out_file.write_all(&meta_bytes)?;
-    out_file.write_all(&apk_bytes)?;
+    out_file.write_all(apk_bytes.as_ref())?;
     out_file.write_all(&(meta_bytes.len() as u64).to_le_bytes())?;
     out_file.write_all(&(apk_bytes.len() as u64).to_le_bytes())?;
     out_file.write_all(TRAILER_MAGIC)?;

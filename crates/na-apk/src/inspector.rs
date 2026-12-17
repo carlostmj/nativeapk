@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::borrow::Cow;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::abi::AndroidAbi;
 use crate::arsc::{resolve_resource_color, resolve_resource_string};
@@ -55,6 +56,61 @@ pub struct ApkMetadata {
     pub asset_count: usize,
 }
 
+/// Combines the base APK and native-library configuration splits from an APKM
+/// into one runtime-readable APK. Split manifests/resources are intentionally
+/// excluded; their package metadata remains in `base.apk`.
+pub fn normalize_apkm_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ApkError> {
+    let mut outer = ZipArchive::new(Cursor::new(bytes))?;
+    let Ok(mut base_entry) = outer.by_name("base.apk") else {
+        return Ok(Cow::Borrowed(bytes));
+    };
+    let mut base = Vec::with_capacity(base_entry.size() as usize);
+    base_entry.read_to_end(&mut base)?;
+    drop(base_entry);
+
+    let mut output = Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(&mut output);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut copied = std::collections::HashSet::new();
+    {
+        let mut archive = ZipArchive::new(Cursor::new(base))?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            let name = entry.name().to_owned();
+            if entry.is_dir() {
+                continue;
+            }
+            writer.start_file(&name, options)?;
+            std::io::copy(&mut entry, &mut writer)?;
+            copied.insert(name);
+        }
+    }
+
+    for index in 0..outer.len() {
+        let name = outer.file_names().nth(index).unwrap_or_default().to_owned();
+        if !name.starts_with("split_config.") || !name.ends_with(".apk") {
+            continue;
+        }
+        let mut split_bytes = Vec::new();
+        outer.by_index(index)?.read_to_end(&mut split_bytes)?;
+        let mut split = ZipArchive::new(Cursor::new(split_bytes))?;
+        for split_index in 0..split.len() {
+            let mut entry = split.by_index(split_index)?;
+            let entry_name = entry.name().to_owned();
+            if entry.is_dir() || !entry_name.starts_with("lib/") || !entry_name.ends_with(".so")
+                || copied.contains(&entry_name)
+            {
+                continue;
+            }
+            writer.start_file(&entry_name, options)?;
+            std::io::copy(&mut entry, &mut writer)?;
+            copied.insert(entry_name);
+        }
+    }
+    writer.finish()?;
+    Ok(Cow::Owned(output.into_inner()))
+}
+
 impl ApkMetadata {
     pub fn abis(&self) -> Vec<&AndroidAbi> {
         self.native_libs.keys().collect()
@@ -77,13 +133,18 @@ impl ApkMetadata {
 
 /// Lê e inspeciona um arquivo `.apk` no disco.
 pub fn inspect_apk_file(path: impl AsRef<Path>) -> Result<ApkMetadata, ApkError> {
-    let file = File::open(path)?;
-    let file_size = file.metadata()?.len();
-    inspect_apk_reader(file, file_size)
+    let bytes = std::fs::read(path)?;
+    inspect_apk_bytes(&bytes)
 }
 
 /// Lê e inspeciona um `.apk` a partir de bytes em memória.
 pub fn inspect_apk_bytes(bytes: &[u8]) -> Result<ApkMetadata, ApkError> {
+    let normalized = normalize_apkm_bytes(bytes)?;
+    inspect_normalized_apk_bytes(normalized.as_ref())
+}
+
+/// Inspects a regular APK that has already been normalized from any container.
+pub fn inspect_normalized_apk_bytes(bytes: &[u8]) -> Result<ApkMetadata, ApkError> {
     inspect_apk_reader(Cursor::new(bytes), bytes.len() as u64)
 }
 
@@ -150,13 +211,14 @@ fn inspect_apk_reader<R: Read + Seek>(reader: R, file_size: u64) -> Result<ApkMe
 
 /// Extrai os blobs brutos `classes*.dex` ordenados de um arquivo `.apk`.
 pub fn read_apk_dex_blobs(path: impl AsRef<Path>) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
-    let file = File::open(path)?;
-    read_apk_dex_blobs_reader(file)
+    let bytes = std::fs::read(path)?;
+    read_apk_dex_blobs_from_bytes(&bytes)
 }
 
 /// Extrai os blobs brutos `classes*.dex` de um `.apk` em memória.
 pub fn read_apk_dex_blobs_from_bytes(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
-    read_apk_dex_blobs_reader(Cursor::new(bytes))
+    let normalized = normalize_apkm_bytes(bytes)?;
+    read_apk_dex_blobs_reader(Cursor::new(normalized.as_ref()))
 }
 
 fn read_apk_dex_blobs_reader<R: Read + Seek>(
@@ -182,8 +244,8 @@ pub fn read_apk_native_libs(
     path: impl AsRef<Path>,
     filter_abi: Option<&AndroidAbi>,
 ) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
-    let file = File::open(path)?;
-    read_apk_native_libs_reader(file, filter_abi)
+    let bytes = std::fs::read(path)?;
+    read_apk_native_libs_from_bytes(&bytes, filter_abi)
 }
 
 /// Extrai bibliotecas nativas (`.so`) de um `.apk` em memória.
@@ -191,7 +253,8 @@ pub fn read_apk_native_libs_from_bytes(
     bytes: &[u8],
     filter_abi: Option<&AndroidAbi>,
 ) -> Result<Vec<(AndroidAbi, String, Vec<u8>)>, ApkError> {
-    read_apk_native_libs_reader(Cursor::new(bytes), filter_abi)
+    let normalized = normalize_apkm_bytes(bytes)?;
+    read_apk_native_libs_reader(Cursor::new(normalized.as_ref()), filter_abi)
 }
 
 fn read_apk_native_libs_reader<R: Read + Seek>(
@@ -219,20 +282,22 @@ fn read_apk_native_libs_reader<R: Read + Seek>(
 
 /// Extrai os arquivos dentro de `assets/` de um `.apk` (chave relativa sem prefixo `assets/`).
 pub fn read_apk_assets(path: impl AsRef<Path>) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
-    let file = File::open(path)?;
-    read_apk_assets_reader(file)
+    let bytes = std::fs::read(path)?;
+    read_apk_assets_from_bytes(&bytes)
 }
 
 /// Extrai os arquivos dentro de `assets/` de um `.apk` em memória.
 pub fn read_apk_assets_from_bytes(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ApkError> {
-    read_apk_assets_reader(Cursor::new(bytes))
+    let normalized = normalize_apkm_bytes(bytes)?;
+    read_apk_assets_reader(Cursor::new(normalized.as_ref()))
 }
 
 /// Extrai uma representa\u00e7\u00e3o raster do \u00edcone declarado no manifesto.
 /// Retorna os bytes originais PNG/WebP; recursos adaptativos XML usam uma imagem
 /// raster de mesmo nome quando o APK tamb\u00e9m inclui fallback para vers\u00f5es antigas.
 pub fn read_apk_icon_from_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, ApkError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let normalized = normalize_apkm_bytes(bytes)?;
+    let mut archive = ZipArchive::new(Cursor::new(normalized.as_ref()))?;
     let mut manifest_bytes = None;
     let mut arsc_bytes = None;
     let mut names = Vec::with_capacity(archive.len());
