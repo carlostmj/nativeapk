@@ -288,6 +288,8 @@ void protect_segment(void* addr, size_t size, uint32_t p_flags) noexcept {
 
 struct LoadedModuleRecord {
     uint64_t load_bias = 0;
+    uint64_t mapped_base = 0;
+    uint64_t mapped_size = 0;
     const void* syms = nullptr;
     bool syms_32 = false;
     const char* strs = nullptr;
@@ -300,6 +302,7 @@ std::mutex g_modules_mu;
 uint32_t g_next_module_id = 1;
 std::unordered_map<uint32_t, LoadedModuleRecord> g_modules;
 std::unordered_map<std::string, uint32_t> g_library_modules;
+std::unordered_map<uint32_t, std::string> g_module_names;
 
 std::string library_basename(const char* name) {
     if (!name) return {};
@@ -494,6 +497,8 @@ NaElfLoadReport load_elf32_x86(const uint8_t* data, size_t len) noexcept {
         rep.module_id = g_next_module_id++;
         g_modules[rep.module_id] = LoadedModuleRecord{
             .load_bias = load_bias,
+            .mapped_base = base_addr,
+            .mapped_size = span,
             .syms = syms,
             .syms_32 = true,
             .strs = strs,
@@ -862,6 +867,8 @@ extern "C" NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len) {
         rep.module_id = g_next_module_id++;
         g_modules[rep.module_id] = LoadedModuleRecord{
             .load_bias = load_bias,
+            .mapped_base = base_addr,
+            .mapped_size = span,
             .syms = syms,
             .syms_32 = false,
             .strs = strs,
@@ -946,7 +953,22 @@ extern "C" void na_native_register_library(uint32_t module_id, const char* libra
     if (!library_name || library_name[0] == '\0') return;
     std::lock_guard lock(g_modules_mu);
     if (g_modules.contains(module_id)) {
-        g_library_modules[library_basename(library_name)] = module_id;
+        const auto name = library_basename(library_name);
+        g_library_modules[name] = module_id;
+        g_module_names[module_id] = name;
+    }
+}
+
+extern "C" void na_native_trace_guest_address(uint64_t address) {
+    std::lock_guard lock(g_modules_mu);
+    for (const auto& [module_id, module] : g_modules) {
+        if (address < module.mapped_base || address - module.mapped_base >= module.mapped_size) continue;
+        const auto name = g_module_names.find(module_id);
+        std::fprintf(stderr, "[na-native] guest address %p -> %s module=%u offset=0x%llx\n",
+                     reinterpret_cast<void*>(static_cast<uintptr_t>(address)),
+                     name == g_module_names.end() ? "<unregistered>" : name->second.c_str(), module_id,
+                     static_cast<unsigned long long>(address - module.load_bias));
+        return;
     }
 }
 

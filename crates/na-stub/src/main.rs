@@ -10,14 +10,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::process;
 
 use na_apk::{
-    inspect_apk_file, read_apk_assets_from_bytes, read_apk_dex_blobs_from_bytes,
+    inspect_apk_bytes, inspect_apk_file, read_apk_assets_from_bytes, read_apk_dex_blobs_from_bytes,
     read_apk_icon_from_bytes, read_apk_native_libs_from_bytes, AndroidAbi,
 };
 use na_dex::DexFile;
 use na_packager::{read_embedded_payload, StubManifest};
 use na_runtime::{
-    clear_native_assets, native_asset_count, register_native_asset, start_dalvik_session,
-    ActivityLaunchReport, AppContextMeta, DalvikSession, RenderedUiElement,
+    clear_native_assets, native_asset_count, register_native_asset, set_android_app_info,
+    start_dalvik_session, ActivityLaunchReport, AppContextMeta, DalvikSession, RenderedUiElement,
 };
 
 use mode::{StubAction, StubLaunchPlan, StubRenderMode, StubSource};
@@ -76,6 +76,18 @@ fn execute_vm_pipeline(
     apk_bytes: &[u8],
 ) -> (String, bool, Option<DalvikSession>) {
     clear_native_assets();
+    let apk_meta = inspect_apk_bytes(apk_bytes).ok();
+    let version_code = apk_meta
+        .as_ref()
+        .and_then(|meta| meta.manifest.version_code)
+        .unwrap_or(0)
+        .min(i32::MAX as u32) as i32;
+    let target_sdk = apk_meta
+        .as_ref()
+        .and_then(|meta| meta.manifest.target_sdk)
+        .unwrap_or(28)
+        .min(i32::MAX as u32) as i32;
+    set_android_app_info(version_code, target_sdk);
     let mut java_assets = BTreeMap::new();
     if let Ok(assets) = read_apk_assets_from_bytes(apk_bytes) {
         for (rel, data) in assets {
@@ -113,7 +125,7 @@ fn execute_vm_pipeline(
     let meta = AppContextMeta {
         package_name: manifest.package_name.clone(),
         version_name: manifest.version_name.clone(),
-        version_code: 1,
+        version_code,
     };
     let (mut session, report) =
         start_dalvik_session(&dexes, &manifest.main_activity, native_libs, meta);

@@ -274,6 +274,7 @@ extern "C" {
     fn na_native_inspect_elf(data: *const u8, len: usize) -> NaElfInspectReportRaw;
     fn na_native_load_elf(data: *const u8, len: usize) -> NaElfLoadReportRaw;
     fn na_native_register_library(module_id: u32, library_name: *const c_char);
+    fn na_native_set_android_app_info(version_code: i32, target_sdk: i32);
     fn na_native_find_export(module_id: u32, symbol_name: *const c_char) -> u64;
     fn na_native_find_registered_native(class_name: *const c_char, method_name: *const c_char) -> u64;
     fn na_native_call_jni_onload(module_id: u32) -> NaJniCallReportRaw;
@@ -755,6 +756,10 @@ pub fn register_native_asset(path: &str, bytes: &[u8]) {
     if let Ok(c_path) = CString::new(path) {
         unsafe { na_native_register_asset(c_path.as_ptr(), bytes.as_ptr(), bytes.len()) }
     }
+}
+
+pub fn set_android_app_info(version_code: i32, target_sdk: i32) {
+    unsafe { na_native_set_android_app_info(version_code, target_sdk) }
 }
 
 pub fn clear_native_assets() {

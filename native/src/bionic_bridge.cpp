@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -40,7 +41,7 @@ uint32_t g_android_page_size = 4096;
 uintptr_t g_stack_chk_guard = static_cast<uintptr_t>(0x5a17c0deu);
 std::atomic<uint32_t> g_next_pthread_key{1};
 thread_local std::unordered_map<uint32_t, void*> g_pthread_values;
-struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; };
+struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; std::string path; };
 std::mutex g_guest_files_mutex;
 std::unordered_map<int, GuestFile> g_guest_files;
 std::atomic<int> g_next_guest_fd{0x6000};
@@ -105,6 +106,12 @@ const unsigned char** android_tolower_pointer() {
 
 bool is_guest_absolute_path(const char* path) {
     return path && path[0] == '/';
+}
+
+bool is_android_obb_path(const char* path) {
+    if (!path) return false;
+    const std::string_view value(path);
+    return value.find("/Android/obb/") != std::string_view::npos && value.ends_with(".obb");
 }
 
 bool copy_guest_file(const char* path, std::vector<uint8_t>& bytes) {
@@ -192,7 +199,7 @@ NA_SYSV_ABI int shim_open(const char* path, int flags, ...) {
         const int fd = g_next_guest_fd.fetch_add(1, std::memory_order_relaxed);
         try {
             std::lock_guard lock(g_guest_files_mutex);
-            g_guest_files.emplace(fd, GuestFile{std::move(bytes), 0});
+            g_guest_files.emplace(fd, GuestFile{std::move(bytes), 0, path ? path : ""});
             if (std::getenv("NA_TRACE_NATIVE"))
                 std::fprintf(stderr, "[na-vfs] open asset %s -> fd=%d\n", path, fd);
             return fd;
@@ -231,8 +238,12 @@ NA_SYSV_ABI int32_t shim_read(int fd, void* buffer, size_t count) {
     if (!buffer) { g_dummy_errno = 14; return -1; }
     const size_t available = it->second.bytes.size() - std::min(it->second.cursor, it->second.bytes.size());
     const size_t n = std::min(available, count);
+    const size_t old_cursor = it->second.cursor;
     if (n) std::memcpy(buffer, it->second.bytes.data() + it->second.cursor, n);
     it->second.cursor += n;
+    if (std::getenv("NA_TRACE_NATIVE") && is_android_obb_path(it->second.path.c_str()))
+        std::fprintf(stderr, "[na-vfs] read %s fd=%d offset=%zu requested=%zu -> %zu\n",
+                     it->second.path.c_str(), fd, old_cursor, count, n);
     return static_cast<int32_t>(n);
 }
 
@@ -263,6 +274,10 @@ NA_SYSV_ABI int64_t shim_lseek64(int fd, int64_t offset, int origin) {
     const int64_t target = base + offset;
     if (base < 0 || target < 0 || static_cast<uint64_t>(target) > it->second.bytes.size()) return -1;
     it->second.cursor = static_cast<size_t>(target);
+    if (std::getenv("NA_TRACE_NATIVE") && is_android_obb_path(it->second.path.c_str()))
+        std::fprintf(stderr, "[na-vfs] seek %s fd=%d offset=%lld whence=%d -> %lld\n",
+                     it->second.path.c_str(), fd, static_cast<long long>(offset), origin,
+                     static_cast<long long>(target));
     return target;
 }
 NA_SYSV_ABI int32_t shim_lseek(int fd, int32_t offset, int origin) {

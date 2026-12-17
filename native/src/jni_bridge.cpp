@@ -11,6 +11,7 @@
 #include <vector>
 
 extern "C" void* na_native_dlopen(const char* library_name);
+extern "C" void na_native_trace_guest_address(uint64_t address);
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -50,12 +51,15 @@ struct ProxyRecord {
 struct JniRuntimeState {
     std::mutex mu;
     uintptr_t next_handle = 0x1000;
+    int32_t app_version_code = 0;
+    int32_t app_target_sdk = 0;
     std::unordered_map<uintptr_t, std::string> classes;
     std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<uintptr_t, std::string> strings;
     std::unordered_map<uintptr_t, std::string> file_paths;
     std::unordered_map<uintptr_t, std::string> method_names;
     std::unordered_map<uintptr_t, std::string> method_signatures;
+    std::unordered_map<uintptr_t, std::string> field_names;
     std::unordered_map<uintptr_t, size_t> iterator_positions;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
     std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
@@ -123,6 +127,8 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
                          static_cast<unsigned long>(info->ContextRecord->Esp));
             for (int i = 0; i < 32; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
             std::fprintf(stderr, "\n");
+            na_native_trace_guest_address(pc);
+            for (int i = 0; i < 32; ++i) na_native_trace_guest_address(stack[i]);
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -333,16 +339,47 @@ uint8_t impl_iterator_has_next(void* object) noexcept {
     } catch (...) { return 0; }
 }
 
-void* impl_get_field_id() noexcept {
+void* impl_get_field_id(const char* name, const char* signature) noexcept {
     try {
         auto& st = state();
         std::lock_guard lock(st.mu);
         const uintptr_t h = st.next_handle++;
+        st.field_names[h] = std::string(name ? name : "") + ":" + (signature ? signature : "");
         ++st.counters.fields_resolved;
         return reinterpret_cast<void*>(h);
     } catch (...) {
         return nullptr;
     }
+}
+
+std::string impl_field_name(void* field_id) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.field_names.find(reinterpret_cast<uintptr_t>(field_id));
+        return it == st.field_names.end() ? std::string{} : it->second;
+    } catch (...) { return {}; }
+}
+
+int32_t impl_android_int_field(void* field_id) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.field_names.find(reinterpret_cast<uintptr_t>(field_id));
+        if (it == st.field_names.end()) return 0;
+        const auto& field = it->second;
+        if (field == "versionCode:I") return st.app_version_code;
+        if (field == "targetSdkVersion:I") return st.app_target_sdk;
+        if (field == "flags:I") return 0;
+        return 0;
+    } catch (...) { return 0; }
+}
+
+void impl_set_android_app_info(int32_t version_code, int32_t target_sdk) noexcept {
+    auto& st = state();
+    std::lock_guard lock(st.mu);
+    st.app_version_code = version_code;
+    st.app_target_sdk = target_sdk;
 }
 
 void* impl_new_string_utf(const char* utf) noexcept {
@@ -601,8 +638,11 @@ NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char* name, const char* 
     return impl_get_method_id(name, signature);
 }
 NA_SYSV_ABI void* jni_from_reflected_method(void*, void* method) noexcept { return method; }
-NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char*, const char*) noexcept {
-    return impl_get_field_id();
+NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char* name, const char* signature) noexcept {
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-field] GetFieldID %s %s\n",
+                     name ? name : "<null>", signature ? signature : "<null>");
+    return impl_get_field_id(name, signature);
 }
 NA_SYSV_ABI void* jni_new_string_utf(void*, const char* utf) noexcept {
     if (std::getenv("NA_TRACE_JNI_METHODS"))
@@ -762,6 +802,21 @@ NA_SYSV_ABI void* jni_get_object_class(void*, void*) noexcept {
 }
 NA_SYSV_ABI void* jni_get_object_field(void*, void*, void*) noexcept {
     return reinterpret_cast<void*>(kJniOpaqueObject);
+}
+NA_SYSV_ABI int32_t jni_get_int_field(void*, void*, void* field) noexcept {
+    const auto name = impl_field_name(field);
+    const auto value = impl_android_int_field(field);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-field] GetIntField %s -> %d\n", name.c_str(), value);
+    return value;
+}
+NA_SYSV_ABI int32_t jni_get_static_int_field(void*, void*, void* field) noexcept {
+    const auto name = impl_field_name(field);
+    const int32_t value = name == "SDK_INT:I" ? 28
+        : name == "GET_META_DATA:I" ? 0x80 : 0;
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-field] GetStaticIntField %s -> %d\n", name.c_str(), value);
+    return value;
 }
 NA_SYSV_ABI void* jni_new_object(void*, void*, void*, ...) noexcept {
     return reinterpret_cast<void*>(kJniOpaqueObject + 3);
@@ -946,8 +1001,9 @@ void init_tables() {
     g_env_vtable[129] = reinterpret_cast<void*>(&jni_int_method);
     g_env_vtable[130] = reinterpret_cast<void*>(&jni_int_method);
     g_env_vtable[131] = reinterpret_cast<void*>(&jni_int_method);
-    g_env_vtable[150] = reinterpret_cast<void*>(&jni_get_object_field);
+    g_env_vtable[150] = reinterpret_cast<void*>(&jni_get_static_int_field);
     g_env_vtable[95] = reinterpret_cast<void*>(&jni_get_object_field);
+    g_env_vtable[100] = reinterpret_cast<void*>(&jni_get_int_field);
     g_env_vtable[145] = reinterpret_cast<void*>(&jni_get_object_field);
     g_env_vtable[172] = reinterpret_cast<void*>(&jni_new_object_array);
     g_env_vtable[173] = reinterpret_cast<void*>(&jni_get_object_array_element);
@@ -978,6 +1034,10 @@ void init_tables() {
 }
 
 } // namespace
+
+extern "C" void na_native_set_android_app_info(int32_t version_code, int32_t target_sdk) {
+    impl_set_android_app_info(version_code, target_sdk);
+}
 
 namespace na::jni {
 

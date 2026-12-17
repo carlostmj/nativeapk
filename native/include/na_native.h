@@ -165,6 +165,10 @@ NaElfLoadReport na_native_load_elf(const uint8_t* data, size_t len);
 uint64_t na_native_find_export(uint32_t module_id, const char* symbol_name);
 uint64_t na_native_find_registered_native(const char* class_name, const char* method_name);
 void na_native_register_library(uint32_t module_id, const char* library_name);
+/** Writes the loaded ELF module and relative offset containing an address to stderr. */
+void na_native_trace_guest_address(uint64_t address);
+/** Supplies the loaded APK's PackageInfo values to the JNI bridge. */
+void na_native_set_android_app_info(int32_t version_code, int32_t target_sdk);
 void* na_native_dlopen(const char* library_name);
 uint64_t na_native_dlsym(void* handle, const char* symbol_name);
 
