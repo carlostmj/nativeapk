@@ -20,6 +20,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <zlib.h>
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
@@ -685,6 +686,16 @@ NA_SYSV_ABI size_t shim_fread(void* ptr, size_t size, size_t nmemb, void* stream
 NA_SYSV_ABI int shim_fclose(void* stream) {
     return stream ? std::fclose(static_cast<std::FILE*>(stream)) : -1;
 }
+NA_SYSV_ABI int shim_inflate_init2(z_streamp stream, int window_bits,
+                                   const char* version, int stream_size) {
+    return ::inflateInit2_(stream, window_bits, version, stream_size);
+}
+NA_SYSV_ABI int shim_inflate(z_streamp stream, int flush) {
+    return ::inflate(stream, flush);
+}
+NA_SYSV_ABI int shim_inflate_end(z_streamp stream) {
+    return ::inflateEnd(stream);
+}
 NA_SYSV_ABI int shim_fseek(void* stream, long offset, int whence) {
     return stream ? std::fseek(static_cast<std::FILE*>(stream), offset, whence) : -1;
 }
@@ -1113,6 +1124,9 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("fclose", &shim_fclose, Io),
     SYM_ENTRY("fseek", &shim_fseek, Io),
     SYM_ENTRY("ftell", &shim_ftell, Io),
+    SYM_ENTRY("inflateInit2_", &shim_inflate_init2, Io),
+    SYM_ENTRY("inflate", &shim_inflate, Io),
+    SYM_ENTRY("inflateEnd", &shim_inflate_end, Io),
     SYM_ENTRY("__system_property_get", &shim_system_property_get, AndroidLog),
     SYM_ENTRY("__android_log_write", &shim_android_log_write, AndroidLog),
     SYM_ENTRY("__android_log_print", &shim_android_log_print, AndroidLog),

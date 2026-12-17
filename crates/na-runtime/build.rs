@@ -45,5 +45,25 @@ fn main() {
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=winmm");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            let compiler = build.get_compiler();
+            if let Ok(output) = std::process::Command::new(compiler.path())
+                .arg("-print-file-name=libz.a")
+                .output()
+            {
+                let candidate = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                let archive = std::path::Path::new(&candidate);
+                if archive.is_file() {
+                    if let Some(parent) = archive.parent() {
+                        println!("cargo:rustc-link-search=native={}", parent.display());
+                    }
+                }
+            }
+            println!("cargo:rustc-link-lib=static=z");
+        } else {
+            println!("cargo:rustc-link-lib=z");
+        }
+    } else {
+        println!("cargo:rustc-link-lib=z");
     }
 }
