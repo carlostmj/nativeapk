@@ -103,6 +103,10 @@ const unsigned char** android_tolower_pointer() {
     return &pointer;
 }
 
+bool is_guest_absolute_path(const char* path) {
+    return path && path[0] == '/';
+}
+
 bool copy_guest_file(const char* path, std::vector<uint8_t>& bytes) {
     if (!path) return false;
     const std::string_view name(path);
@@ -200,9 +204,11 @@ NA_SYSV_ABI int shim_open(const char* path, int flags, ...) {
 #if defined(_WIN32)
     if (std::getenv("NA_TRACE_NATIVE") && path)
         std::fprintf(stderr, "[na-vfs] open missing %s flags=0x%x\n", path, flags);
-    if (path) {
+    if (path && !is_guest_absolute_path(path)) {
         const int host_flags = (flags & 3) | _O_BINARY;
-        return ::_open(path, host_flags);
+        const int fd = ::_open(path, host_flags);
+        if (fd < 0) g_dummy_errno = errno == ENOENT ? 2 : errno;
+        return fd;
     }
     g_dummy_errno = 2;
     return -1;
@@ -277,10 +283,40 @@ bool is_proc_path(const char* path) {
 NA_SYSV_ABI int shim_access(const char* path, int mode) {
     if (guest_asset_exists(path) || is_proc_path(path)) return 0;
 #if defined(_WIN32)
+    if (is_guest_absolute_path(path)) { g_dummy_errno = 2; return -1; }
     return path ? ::_access(path, mode) : -1;
 #else
     return -1;
 #endif
+}
+NA_SYSV_ABI int32_t shim_readlink(const char* path, char* buffer, size_t capacity) {
+    if (!path || !buffer || capacity == 0) { g_dummy_errno = 14; return -1; }
+    std::string_view target;
+    if (std::strcmp(path, "/proc/self/exe") == 0 || std::strcmp(path, "/proc/curproc/file") == 0)
+        target = "/data/app/com.kiloo.subwaysurf/base.apk";
+    else if (std::strncmp(path, "/proc/self/fd/", 14) == 0)
+        target = "/data/app/com.kiloo.subwaysurf/base.apk";
+    else { g_dummy_errno = 2; return -1; }
+    const size_t count = std::min(capacity, target.size());
+    std::memcpy(buffer, target.data(), count);
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-vfs] readlink %s -> %.*s\n", path,
+                     static_cast<int>(count), buffer);
+    return static_cast<int32_t>(count);
+}
+NA_SYSV_ABI char* shim_getcwd(char* buffer, size_t capacity) {
+    static constexpr char cwd[] = "/data/user/0/com.kiloo.subwaysurf";
+    constexpr size_t length = sizeof(cwd);
+    if (!buffer) {
+        if (capacity != 0 && capacity < length) { g_dummy_errno = 34; return nullptr; }
+        buffer = static_cast<char*>(std::malloc(length));
+        if (!buffer) { g_dummy_errno = 12; return nullptr; }
+    } else if (capacity < length) {
+        g_dummy_errno = 34;
+        return nullptr;
+    }
+    std::memcpy(buffer, cwd, length);
+    return buffer;
 }
 NA_SYSV_ABI int shim_stat(const char* path, void* out) {
     if (out && is_proc_path(path)) {
@@ -293,7 +329,10 @@ NA_SYSV_ABI int shim_stat(const char* path, void* out) {
         return 0;
     }
     size_t size = 0;
-    if (!out || !guest_asset_exists(path, &size)) return -1;
+    if (!out || !guest_asset_exists(path, &size)) {
+        if (is_guest_absolute_path(path)) g_dummy_errno = 2;
+        return -1;
+    }
     auto* bytes = static_cast<uint8_t*>(out);
     std::memset(bytes, 0, 96);
     const uint32_t mode = 0100444;
@@ -393,6 +432,26 @@ NA_SYSV_ABI const void* shim_memchr(const void* s, int c, size_t n) {
     return std::memchr(s, c, n);
 }
 NA_SYSV_ABI size_t shim_strlen(const char* s) { return std::strlen(s); }
+NA_SYSV_ABI char* shim_strtok_r(char* text, const char* delimiters, char** save) {
+    if (!delimiters || !save) return nullptr;
+    char* cursor = text ? text : *save;
+    if (!cursor) return nullptr;
+    cursor += std::strspn(cursor, delimiters);
+    if (*cursor == '\0') { *save = nullptr; return nullptr; }
+    char* token = cursor;
+    cursor += std::strcspn(cursor, delimiters);
+    if (*cursor) { *cursor++ = '\0'; *save = cursor; }
+    else *save = nullptr;
+    return token;
+}
+NA_SYSV_ABI char* shim_strsep(char** text, const char* delimiters) {
+    if (!text || !*text || !delimiters) return nullptr;
+    char* token = *text;
+    char* delimiter = std::strpbrk(token, delimiters);
+    if (delimiter) { *delimiter = '\0'; *text = delimiter + 1; }
+    else *text = nullptr;
+    return token;
+}
 NA_SYSV_ABI int shim_strcmp(const char* a, const char* b) { return std::strcmp(a, b); }
 NA_SYSV_ABI int shim_strncmp(const char* a, const char* b, size_t n) {
     return std::strncmp(a, b, n);
@@ -489,6 +548,7 @@ NA_SYSV_ABI void* shim_fopen(const char* path, const char* mode) {
     }
     if (std::getenv("NA_TRACE_NATIVE"))
         std::fprintf(stderr, "[na-vfs] fopen host %s mode=%s\n", path, mode);
+    if (is_guest_absolute_path(path)) { g_dummy_errno = 2; return nullptr; }
     return std::fopen(path, mode);
 }
 NA_SYSV_ABI size_t shim_fread(void* ptr, size_t size, size_t nmemb, void* stream) {
@@ -883,6 +943,8 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("strchr", &shim_strchr, String),
     SYM_ENTRY("strrchr", &shim_strrchr, String),
     SYM_ENTRY("strstr", &shim_strstr, String),
+    SYM_ENTRY("strtok_r", &shim_strtok_r, String),
+    SYM_ENTRY("strsep", &shim_strsep, String),
     SYM_ENTRY("strtol", &shim_strtol, String),
 
     SYM_ENTRY("puts", &shim_puts, Io),
@@ -896,6 +958,8 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("lseek", &shim_lseek, Io),
     SYM_ENTRY("lseek64", &shim_lseek64, Io),
     SYM_ENTRY("access", &shim_access, Io),
+    SYM_ENTRY("readlink", &shim_readlink, Io),
+    SYM_ENTRY("getcwd", &shim_getcwd, Io),
     SYM_ENTRY("stat", &shim_stat, Io),
     SYM_ENTRY("stat64", &shim_stat, Io),
     SYM_ENTRY("statfs", &shim_statfs, Io),
