@@ -56,4 +56,4 @@ $env:Boost_INCLUDE_DIR = "C:\dev\boost\include"
 cargo build -p na-stub --release --target x86_64-pc-windows-gnu
 ```
 
-O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-page-map-probe-35` de `dist\Subway Surf.exe`. O Unity ainda para ao consultar o ponteiro guest `0x20000010`; o menu real nao foi alcancado e a meta segue aberta. Veja [o status detalhado](docs/subway-surf-status.md).
+O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-stable-page-probe-37` de `dist\Subway Surf.exe`. O Unity ainda para ao consultar o ponteiro guest `0x20000010`; o menu real nao foi alcancado e a meta segue aberta. Veja [o status detalhado](docs/subway-surf-status.md).
