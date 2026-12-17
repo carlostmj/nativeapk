@@ -106,6 +106,7 @@ pub struct FrameworkState {
     available_native_libs: BTreeMap<String, Vec<u8>>,
     arm64_guest_load_attempted: bool,
     arm64_guest_load_report: Option<Arm64GroupLoadReport>,
+    last_arm64_call_timed_out: bool,
     text_views: BTreeMap<u32, String>,
     string_builders: BTreeMap<u32, String>,
 }
@@ -118,6 +119,10 @@ enum PendingJniArray {
 impl FrameworkState {
     pub fn set_available_native_libs(&mut self, libs: BTreeMap<String, Vec<u8>>) {
         self.available_native_libs = libs;
+    }
+
+    pub fn arm64_last_call_timed_out(&self) -> bool {
+        self.last_arm64_call_timed_out
     }
 
     fn load_arm64_guest_group(&mut self, initial_library_path: &str) -> Option<Arm64GroupLoadReport> {
@@ -263,6 +268,7 @@ impl FrameworkState {
         mut arrays: Option<&mut BTreeMap<u32, Vec<DalvikValue>>>,
         is_static: bool,
     ) -> Option<(u32, u64, String, DalvikValue)> {
+        self.last_arm64_call_timed_out = false;
         if self.arm64_guest_load_report.is_some() {
             let (receiver, dex_args) = if is_static {
                 (0x1234u64, args)
@@ -282,9 +288,10 @@ impl FrameworkState {
             }).collect();
             let internal_class = class_desc.strip_prefix('L').unwrap_or(class_desc)
                 .strip_suffix(';').unwrap_or(class_desc.strip_prefix('L').unwrap_or(class_desc));
-            if let Some((raw_ret, steps)) = call_arm64_jni(internal_class, method_name, receiver, &native_args) {
+            if let Some((raw_ret, steps, end_pc)) = call_arm64_jni(internal_class, method_name, receiver, &native_args) {
+                self.last_arm64_call_timed_out = steps >= 2_000_000;
                 if std::env::var_os("NA_TRACE_NATIVE").is_some() {
-                    eprintln!("[na-arm64-jni] Dalvik {class_desc}->{method_name} returned 0x{raw_ret:x} steps={steps}");
+                    eprintln!("[na-arm64-jni] Dalvik {class_desc}->{method_name} returned 0x{raw_ret:x} steps={steps} end=0x{end_pc:x} capped={}", self.last_arm64_call_timed_out);
                 }
                 return Some((u32::MAX, 0, format!("ARM64:{internal_class}->{method_name}"), DalvikValue::Long(raw_ret)));
             }

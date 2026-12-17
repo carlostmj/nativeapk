@@ -621,13 +621,27 @@ impl DalvikSession {
         let Some(player) = self.bridge.context.surface_callbacks.first().cloned() else {
             return Ok(false);
         };
-        match self.bridge.on_invoke(
-            InvokeKind::Virtual,
+        let method_flags = find_method_across_dexes(
+            &self.dexes,
             "Lcom/unity3d/player/UnityPlayer;",
             "nativeRender",
-            &[player],
+        ).map(|(_, method)| method.access_flags);
+        let is_static = method_flags.is_some_and(|flags| flags & 0x8 != 0);
+        if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+            eprintln!("[na-render] nativeRender access_flags={method_flags:?} static={is_static}");
+        }
+        let (kind, args) = if is_static {
+            (InvokeKind::Static, &[][..])
+        } else {
+            (InvokeKind::Virtual, std::slice::from_ref(&player))
+        };
+        match self.bridge.on_invoke(
+            kind,
+            "Lcom/unity3d/player/UnityPlayer;",
+            "nativeRender",
+            args,
         ) {
-            HostCallOutcome::Handled(_) => Ok(true),
+            HostCallOutcome::Handled(_) => Ok(!self.bridge.framework.arm64_last_call_timed_out()),
             HostCallOutcome::Unhandled => Ok(false),
         }
     }
@@ -636,11 +650,21 @@ impl DalvikSession {
         let Some(player) = self.bridge.context.surface_callbacks.first().cloned() else {
             return Ok(false);
         };
-        match self.bridge.on_invoke(
-            InvokeKind::Virtual,
+        let is_static = find_method_across_dexes(
+            &self.dexes,
             "Lcom/unity3d/player/UnityPlayer;",
             "nativeResume",
-            &[player],
+        ).is_some_and(|(_, method)| method.access_flags & 0x8 != 0);
+        let (kind, args) = if is_static {
+            (InvokeKind::Static, &[][..])
+        } else {
+            (InvokeKind::Virtual, std::slice::from_ref(&player))
+        };
+        match self.bridge.on_invoke(
+            kind,
+            "Lcom/unity3d/player/UnityPlayer;",
+            "nativeResume",
+            args,
         ) {
             HostCallOutcome::Handled(_) => Ok(true),
             HostCallOutcome::Unhandled => Ok(false),

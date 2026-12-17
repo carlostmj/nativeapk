@@ -163,6 +163,7 @@ struct Arm64GuestEnv {
     std::vector<uint8_t> stack;
     std::vector<std::string> trampolines;
     std::vector<Arm64GuestRegion> regions;
+    std::vector<std::pair<uint64_t, uint64_t>> executable_ranges;
     uint64_t return_va = 0;
     std::unordered_map<uint64_t, void*> host_handles;
     std::unordered_map<uint64_t, std::string> jni_classes;
@@ -171,13 +172,22 @@ struct Arm64GuestEnv {
     std::unordered_map<std::string, uint64_t> guest_exports;
     std::unordered_set<std::string> external_calls_seen;
     std::unordered_set<uint64_t> pthread_once_completed;
+    std::unordered_map<uint64_t, uint64_t> pthread_specific;
+    std::unordered_map<uint64_t, std::string> locale_handles;
+    std::unordered_map<uint64_t, uint64_t> jni_object_refs;
+    uint64_t current_locale = 0;
     std::string current_module;
     uint64_t guest_java_vm = 0;
     uint64_t guest_jni_env = 0;
+    uint64_t tpidr_el0 = 0;
     uint64_t next_host_handle = 0x5000'0000ULL;
 
     Arm64GuestEnv(uint8_t* img, size_t sz, uint64_t base)
-        : image(img), image_size(sz), base_va(base), heap(kHeapSize, 0), stack(kStackSize, 0) {}
+        : image(img), image_size(sz), base_va(base), heap(kHeapSize, 0), stack(kStackSize, 0) {
+        tpidr_el0 = guest_alloc(4096);
+        // Bionic stores the stack-protector guard at TPIDR_EL0 + 0x28 on AArch64.
+        write_mem(tpidr_el0 + 0x28, sizeof(uint64_t), 0x6a09e667f3bcc909ULL);
+    }
 
     void* translate_ptr(uint64_t va, size_t len = 1) noexcept {
         for (const auto& region : regions) {
@@ -196,6 +206,11 @@ struct Arm64GuestEnv {
             return stack.data() + (va - kStackBaseVa);
         }
         return nullptr;
+    }
+
+    bool is_executable(uint64_t va) const noexcept {
+        return std::any_of(executable_ranges.begin(), executable_ranges.end(),
+            [va](const auto& range) { return va >= range.first && va < range.second; });
     }
 
     const char* translate_cstr(uint64_t va) noexcept {
@@ -228,9 +243,23 @@ struct Arm64GuestEnv {
     }
 
     uint64_t guest_alloc(size_t bytes) noexcept {
-        if (bytes > kMaxGuestHeapSize || heap_bump > kMaxGuestHeapSize - bytes) return 0;
+        if (bytes > kMaxGuestHeapSize || heap_bump > kMaxGuestHeapSize - bytes) {
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-arm64-alloc-failed] module=%s bytes=%llu bump=%llu limit=%llu\n",
+                    current_module.c_str(), static_cast<unsigned long long>(bytes),
+                    static_cast<unsigned long long>(heap_bump),
+                    static_cast<unsigned long long>(kMaxGuestHeapSize));
+            return 0;
+        }
         const size_t aligned = (bytes + 15) & ~size_t(15);
-        if (aligned > kMaxGuestHeapSize - heap_bump) return 0;
+        if (aligned > kMaxGuestHeapSize - heap_bump) {
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-arm64-alloc-failed] module=%s bytes=%llu aligned=%llu bump=%llu limit=%llu\n",
+                    current_module.c_str(), static_cast<unsigned long long>(bytes),
+                    static_cast<unsigned long long>(aligned), static_cast<unsigned long long>(heap_bump),
+                    static_cast<unsigned long long>(kMaxGuestHeapSize));
+            return 0;
+        }
         const size_t required = heap_bump + aligned;
         if (required > heap.size()) {
             const size_t grown = std::min(kMaxGuestHeapSize,
@@ -241,6 +270,22 @@ struct Arm64GuestEnv {
         const uint64_t addr = kHeapBaseVa + heap_bump;
         heap_bump = required;
         return addr;
+    }
+
+    uint64_t jni_ref_for_object(uint64_t object_id) noexcept {
+        if (object_id == 0) return 0;
+        if (const auto it = jni_object_refs.find(object_id); it != jni_object_refs.end())
+            return it->second;
+        const uint64_t object = guest_alloc(64);
+        const uint64_t local_ref_slot = guest_alloc(8);
+        if (!object || !local_ref_slot) return 0;
+        // The Android JNI local reference is an indirect handle to its guest object.
+        // Keep a stable per-Dalvik-object slot across native calls.
+        write_mem(object, sizeof(object_id), object_id);
+        write_mem(object + 8, sizeof(uint64_t), 1);
+        write_mem(local_ref_slot, sizeof(object), object);
+        jni_object_refs.emplace(object_id, local_ref_slot);
+        return local_ref_slot;
     }
 
     template <typename FnPtr>
@@ -467,8 +512,7 @@ struct Arm64GuestEnv {
             sym == "pthread_mutex_lock" || sym == "pthread_mutex_unlock" ||
             sym == "pthread_rwlock_init" || sym == "pthread_condattr_init" ||
             sym == "pthread_condattr_setclock" || sym == "pthread_condattr_destroy" ||
-            sym == "pthread_cond_init" || sym == "pthread_key_delete" ||
-            sym == "pthread_setspecific") {
+            sym == "pthread_cond_init") {
             cpu.x[0] = 0;
             return;
         }
@@ -486,11 +530,79 @@ struct Arm64GuestEnv {
             return;
         }
         if (sym == "pthread_key_create") {
+            const uint64_t key_out = cpu.x[0];
             const uint32_t key = static_cast<uint32_t>(next_host_handle++);
-            cpu.x[0] = write_mem(cpu.x[0], sizeof(key), key) ? 0 : static_cast<uint64_t>(-14);
+            const bool wrote = write_mem(key_out, sizeof(key), key);
+            cpu.x[0] = wrote ? 0 : static_cast<uint64_t>(-14);
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-pthread-tls] key_create out=0x%llx key=%u result=%lld\n",
+                    static_cast<unsigned long long>(key_out), key,
+                    static_cast<long long>(cpu.x[0]));
             return;
         }
-        if (sym == "pthread_getspecific") { cpu.x[0] = 0; return; }
+        if (sym == "pthread_setspecific") {
+            const uint64_t key = cpu.x[0], value = cpu.x[1];
+            pthread_specific[cpu.x[0]] = cpu.x[1];
+            cpu.x[0] = 0;
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-pthread-tls] set key=%llu value=0x%llx\n",
+                    static_cast<unsigned long long>(key), static_cast<unsigned long long>(value));
+            return;
+        }
+        if (sym == "pthread_getspecific") {
+            const uint64_t key = cpu.x[0];
+            const auto it = pthread_specific.find(key);
+            cpu.x[0] = it == pthread_specific.end() ? 0 : it->second;
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-pthread-tls] get key=%llu value=0x%llx known=%d\n",
+                    static_cast<unsigned long long>(key),
+                    static_cast<unsigned long long>(cpu.x[0]), it != pthread_specific.end());
+            return;
+        }
+        if (sym == "pthread_key_delete") {
+            pthread_specific.erase(cpu.x[0]);
+            cpu.x[0] = 0;
+            return;
+        }
+        if (sym == "newlocale") {
+            const std::string name = read_guest_string(cpu.x[1]);
+            const uint64_t locale = guest_alloc(256);
+            if (locale) {
+                locale_handles[locale] = name.empty() ? "C" : name;
+                if (cpu.x[2] && locale_handles.contains(cpu.x[2]))
+                    locale_handles[locale] = locale_handles[cpu.x[2]];
+            }
+            cpu.x[0] = locale;
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-arm64-locale] newlocale name=%s ptr=0x%llx\n",
+                    name.empty() ? "C" : name.c_str(), static_cast<unsigned long long>(locale));
+            return;
+        }
+        if (sym == "duplocale") {
+            const auto it = locale_handles.find(cpu.x[0]);
+            const uint64_t copy = guest_alloc(256);
+            if (copy && it != locale_handles.end()) locale_handles[copy] = it->second;
+            cpu.x[0] = copy;
+            return;
+        }
+        if (sym == "freelocale") {
+            locale_handles.erase(cpu.x[0]);
+            if (cpu.x[0] == current_locale) current_locale = 0;
+            return;
+        }
+        if (sym == "uselocale") {
+            const uint64_t requested = cpu.x[0];
+            const uint64_t previous = current_locale;
+            if (requested && locale_handles.contains(requested)) current_locale = requested;
+            cpu.x[0] = previous;
+            return;
+        }
+        if (sym == "strcoll" || sym == "strcmp") {
+            const std::string lhs = read_guest_string(cpu.x[0]);
+            const std::string rhs = read_guest_string(cpu.x[1]);
+            cpu.x[0] = static_cast<uint64_t>(static_cast<int64_t>(lhs.compare(rhs)));
+            return;
+        }
         if (sym == "pthread_self") { cpu.x[0] = 1; return; }
         if (sym == "__cxa_atexit") { cpu.x[0] = 0; return; }
         if (sym == "__android_log_vprint") { cpu.x[0] = 0; return; }
@@ -721,6 +833,11 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
     uint64_t ticks = 0;
     uint64_t tick_budget = 10'000'000;
     uint32_t extern_calls = 0;
+    uint32_t exclusive_debug_count = 0;
+    uint32_t invalid_read_debug_count = 0;
+    uint64_t stop_address = 0;
+    int stop_reason = 0;
+    uint64_t resume_address = 0;
     static constexpr uint32_t kReturnSvc = 0xFFFF;
     static constexpr uint32_t kRetInsn = 0xD65F03C0;
 
@@ -735,14 +852,37 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
         }
         if (va == (env.return_va ? env.return_va : env.base_va + env.image_size))
             return 0xD4000001U | (kReturnSvc << 5);
+        if (!env.is_executable(va)) {
+            stop_address = va;
+            stop_reason = 1;
+            return std::nullopt;
+        }
         uint64_t word = 0;
-        if (!env.read_mem(va, 4, word)) return std::nullopt;
+        if (!env.read_mem(va, 4, word)) {
+            stop_address = va;
+            stop_reason = 1;
+            return std::nullopt;
+        }
         return static_cast<uint32_t>(word);
     }
     uint8_t MemoryRead8(uint64_t a) override { uint64_t v=0; env.read_mem(a,1,v); return static_cast<uint8_t>(v); }
     uint16_t MemoryRead16(uint64_t a) override { uint64_t v=0; env.read_mem(a,2,v); return static_cast<uint16_t>(v); }
     uint32_t MemoryRead32(uint64_t a) override { uint64_t v=0; env.read_mem(a,4,v); return static_cast<uint32_t>(v); }
-    uint64_t MemoryRead64(uint64_t a) override { uint64_t v=0; env.read_mem(a,8,v); return v; }
+    uint64_t MemoryRead64(uint64_t a) override {
+        uint64_t v=0;
+        if (!env.read_mem(a,8,v) && a < 0x10000 && invalid_read_debug_count < 32 &&
+            std::getenv("NA_TRACE_NATIVE")) {
+            ++invalid_read_debug_count;
+            std::fprintf(stderr, "[na-arm64-invalid-read] module=%s pc=0x%llx addr=0x%llx x0=0x%llx x1=0x%llx x19=0x%llx x20=0x%llx\n",
+                env.current_module.c_str(), static_cast<unsigned long long>(jit ? jit->GetPC() : 0),
+                static_cast<unsigned long long>(a),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(0) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(1) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(19) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(20) : 0));
+        }
+        return v;
+    }
     Dynarmic::A64::Vector MemoryRead128(uint64_t a) override {
         Dynarmic::A64::Vector v{}; if (const void* p=env.translate_ptr(a,16)) std::memcpy(v.data(),p,16); return v;
     }
@@ -753,7 +893,57 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
     void MemoryWrite128(uint64_t a,Dynarmic::A64::Vector v) override {
         if (void* p=env.translate_ptr(a,16)) std::memcpy(p,v.data(),16);
     }
-    void InterpreterFallback(uint64_t, size_t) override { if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
+    bool MemoryWriteExclusive8(uint64_t a,uint8_t value,uint8_t expected) override {
+        uint64_t current=0;
+        return env.read_mem(a,1,current) && static_cast<uint8_t>(current)==expected &&
+               env.write_mem(a,1,value);
+    }
+    bool MemoryWriteExclusive16(uint64_t a,uint16_t value,uint16_t expected) override {
+        uint64_t current=0;
+        return env.read_mem(a,2,current) && static_cast<uint16_t>(current)==expected &&
+               env.write_mem(a,2,value);
+    }
+    bool MemoryWriteExclusive32(uint64_t a,uint32_t value,uint32_t expected) override {
+        uint64_t current=0;
+        return env.read_mem(a,4,current) && static_cast<uint32_t>(current)==expected &&
+               env.write_mem(a,4,value);
+    }
+    bool MemoryWriteExclusive64(uint64_t a,uint64_t value,uint64_t expected) override {
+        uint64_t current=0;
+        const bool readable=env.read_mem(a,8,current);
+        const bool equal=readable && current==expected;
+        const bool written=equal && env.write_mem(a,8,value);
+        if (!written && env.current_module == "Dalvik->ARM64 JNI" && exclusive_debug_count < 16 &&
+            std::getenv("NA_TRACE_NATIVE")) {
+            ++exclusive_debug_count;
+            std::fprintf(stderr, "[na-arm64-exclusive] module=%s pc=0x%llx addr=0x%llx expected=0x%llx current=0x%llx readable=%d x0=0x%llx x1=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx\n",
+                env.current_module.c_str(), static_cast<unsigned long long>(jit ? jit->GetPC() : 0),
+                static_cast<unsigned long long>(a),
+                static_cast<unsigned long long>(expected), static_cast<unsigned long long>(current), readable,
+                static_cast<unsigned long long>(jit ? jit->GetRegister(0) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(1) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(19) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(20) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(21) : 0),
+                static_cast<unsigned long long>(jit ? jit->GetRegister(22) : 0));
+        }
+        return written;
+    }
+    bool MemoryWriteExclusive128(uint64_t a,Dynarmic::A64::Vector value,
+                                 Dynarmic::A64::Vector expected) override {
+        void* raw=env.translate_ptr(a,16);
+        if (!raw) return false;
+        Dynarmic::A64::Vector current{};
+        std::memcpy(current.data(),raw,16);
+        if (current!=expected) return false;
+        std::memcpy(raw,value.data(),16);
+        return true;
+    }
+    void InterpreterFallback(uint64_t pc, size_t) override {
+        stop_address = pc;
+        stop_reason = 2;
+        if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    }
     void CallSVC(uint32_t swi) override {
         if (!jit) return;
         if (swi == kReturnSvc) { jit->HaltExecution(); return; }
@@ -766,7 +956,25 @@ struct DynarmicCallbacks final : Dynarmic::A64::UserCallbacks {
         env.dispatch_extern(env.trampolines[swi - 1], cpu);
         jit->SetRegisters(cpu.x);
     }
-    void ExceptionRaised(uint64_t, Dynarmic::A64::Exception) override { if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
+    void ExceptionRaised(uint64_t pc, Dynarmic::A64::Exception exception) override {
+        // ARM hint/event instructions do not need a host-side scheduler: they
+        // are no-ops in this single-threaded guest until guest threads exist.
+        switch (exception) {
+        case Dynarmic::A64::Exception::WaitForInterrupt:
+        case Dynarmic::A64::Exception::WaitForEvent:
+        case Dynarmic::A64::Exception::SendEvent:
+        case Dynarmic::A64::Exception::SendEventLocal:
+        case Dynarmic::A64::Exception::Yield:
+            resume_address = pc + 4;
+            if (jit) jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
+            return;
+        default:
+            break;
+        }
+        stop_address = pc;
+        stop_reason = 3 + static_cast<int>(exception);
+        if (jit) jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    }
     void AddTicks(uint64_t n) override { ticks += n; }
     uint64_t GetTicksRemaining() override {
         return ticks < tick_budget ? tick_budget - ticks : 0;
@@ -779,6 +987,7 @@ uint64_t exec_dynarmic(Arm64GuestEnv& env, Arm64CpuState& cpu,
     DynarmicCallbacks callbacks(env, instruction_budget);
     Dynarmic::A64::UserConfig config{&callbacks};
     config.enable_cycle_counting = true;
+    config.tpidr_el0 = &env.tpidr_el0;
     Dynarmic::ExclusiveMonitor global_monitor(1);
     config.global_monitor = &global_monitor;
     Dynarmic::A64::Jit jit(config);
@@ -787,12 +996,23 @@ uint64_t exec_dynarmic(Arm64GuestEnv& env, Arm64CpuState& cpu,
     jit.SetSP(cpu.sp ? cpu.sp : kStackBaseVa + kStackSize - 64);
     jit.SetPC(cpu.pc);
     jit.SetRegister(30, env.return_va ? env.return_va : env.base_va + env.image_size);
-    jit.Run();
+    do {
+        callbacks.resume_address = 0;
+        jit.Run();
+        if (!callbacks.resume_address || callbacks.ticks >= instruction_budget) break;
+        jit.SetPC(callbacks.resume_address);
+        jit.ClearHalt(Dynarmic::HaltReason::UserDefined1);
+    } while (true);
     cpu.x = jit.GetRegisters();
     cpu.sp = jit.GetSP();
     cpu.pc = jit.GetPC();
     cpu.steps_executed = static_cast<uint32_t>(std::min<uint64_t>(callbacks.ticks, UINT32_MAX));
     cpu.extern_calls = callbacks.extern_calls;
+    if (callbacks.stop_reason && std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-arm64-stop] module=%s reason=%d address=0x%llx entry=0x%llx\n",
+                     env.current_module.c_str(), callbacks.stop_reason,
+                     static_cast<unsigned long long>(callbacks.stop_address),
+                     static_cast<unsigned long long>(cpu.pc));
     return cpu.x[0];
 }
 #endif
@@ -1592,6 +1812,14 @@ extern "C" NaArm64ExecReport na_native_exec_arm64_export(const uint8_t* data, si
     }
 
     na::arm64::Arm64GuestEnv env(image.data(), image.size(), base_va);
+    for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+        const auto* ph = reinterpret_cast<const Elf64Phdr*>(
+            data + eh->e_phoff + static_cast<size_t>(i) * eh->e_phentsize);
+        if (ph->p_type == static_cast<uint32_t>(SegmentType::Load) && (ph->p_flags & 1U)) {
+            env.executable_ranges.emplace_back(base_va + (ph->p_vaddr - min_vaddr),
+                base_va + (ph->p_vaddr - min_vaddr) + ph->p_memsz);
+        }
+    }
 
     auto sym_name_at = [&](uint32_t sym_idx) -> std::string_view {
         if (symtab_va < min_vaddr || strtab_va < min_vaddr || syment < sizeof(Elf64Sym)) return {};
@@ -1797,6 +2025,9 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
             const size_t off = image_offset(m, ph->p_vaddr, static_cast<size_t>(ph->p_filesz));
             if (off == SIZE_MAX) { out.status = NA_ELF_INVALID_BOUNDS; return out; }
             std::memcpy(mem + off, m.input + ph->p_offset, static_cast<size_t>(ph->p_filesz));
+            if (ph->p_flags & 1U)
+                state->env.executable_ranges.emplace_back(m.load_bias + ph->p_vaddr,
+                    m.load_bias + ph->p_vaddr + ph->p_memsz);
         }
         if (m.dynamic_vaddr && m.dynamic_size) {
             const size_t off = image_offset(m, m.dynamic_vaddr, static_cast<size_t>(m.dynamic_size));
@@ -2057,8 +2288,9 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
             if (cpu.steps_executed >= kConstructorBudget) {
                 ++state->report.constructors_timed_out;
                 if (std::getenv("NA_TRACE_NATIVE"))
-                    std::fprintf(stderr, "[na-arm64-linker] constructor timeout %s %s pc=0x%llx\n",
-                                 m.name.c_str(), kind, static_cast<unsigned long long>(address));
+                    std::fprintf(stderr, "[na-arm64-linker] constructor timeout %s %s entry=0x%llx end=0x%llx steps=%u\n",
+                                 m.name.c_str(), kind, static_cast<unsigned long long>(address),
+                                 static_cast<unsigned long long>(cpu.pc), cpu.steps_executed);
             }
 #else
             exec_env(state->env, cpu, 32768);
@@ -2093,6 +2325,7 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
             ++state->report.jni_onload_called;
             Arm64CpuState cpu{};
             cpu.pc = m.load_bias + sym.st_value;
+            const uint64_t jni_onload_entry = cpu.pc;
             cpu.x[0] = state->env.guest_java_vm;
             state->env.current_module = m.name;
 #ifdef NA_HAS_DYNARMIC
@@ -2110,8 +2343,10 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
                 ++state->report.jni_onload_failed;
             }
             if (std::getenv("NA_TRACE_NATIVE"))
-                std::fprintf(stderr, "[na-arm64-linker] JNI_OnLoad %s return=0x%llx steps=%u pc=0x%llx\n",
-                             m.name.c_str(), static_cast<unsigned long long>(cpu.x[0]), cpu.steps_executed,
+                std::fprintf(stderr, "[na-arm64-linker] JNI_OnLoad %s entry=0x%llx bias=0x%llx return=0x%llx steps=%u pc=0x%llx\n",
+                             m.name.c_str(), static_cast<unsigned long long>(jni_onload_entry),
+                             static_cast<unsigned long long>(m.load_bias),
+                             static_cast<unsigned long long>(cpu.x[0]), cpu.steps_executed,
                              static_cast<unsigned long long>(cpu.pc));
             break;
         }
@@ -2174,7 +2409,8 @@ extern "C" NaArm64GroupLoadReport na_native_load_arm64_group(
 
 extern "C" int64_t na_native_call_arm64_jni(const char* class_name, const char* method_name,
                                                uint64_t receiver, const uint64_t* args,
-                                               size_t arg_count, uint64_t* steps_out) {
+                                               size_t arg_count, uint64_t* steps_out,
+                                               uint64_t* end_pc_out) {
     if (!class_name || !method_name || arg_count > 16 || (arg_count && !args)) return 0;
     std::lock_guard lock(g_arm64_runtime_mutex);
     if (!g_arm64_runtime) return 0;
@@ -2182,6 +2418,17 @@ extern "C" int64_t na_native_call_arm64_jni(const char* class_name, const char* 
     const std::string prefix = std::string(class_name) + "->" + method_name + "(";
     auto native = std::find_if(env.registered_natives.begin(), env.registered_natives.end(),
         [&](const auto& entry) { return entry.first.rfind(prefix, 0) == 0; });
+    if (native == env.registered_natives.end() &&
+        std::string_view(class_name).rfind("com/unity3d/player/", 0) == 0) {
+        const std::string method_token = "->" + std::string(method_name) + "(";
+        native = std::find_if(env.registered_natives.begin(), env.registered_natives.end(),
+            [&](const auto& entry) {
+                if (entry.first.find(method_token) == std::string::npos) return false;
+                const auto owner_end = entry.first.find("->");
+                return owner_end == std::string::npos || owner_end == 0 ||
+                       entry.first.compare(0, owner_end, "com/unity3d/player/") == 0;
+            });
+    }
     uint64_t address = 0;
     if (native != env.registered_natives.end()) {
         address = native->second;
@@ -2200,14 +2447,26 @@ extern "C" int64_t na_native_call_arm64_jni(const char* class_name, const char* 
     na::arm64::Arm64CpuState cpu{};
     cpu.pc = address;
     cpu.x[0] = env.guest_jni_env;
-    cpu.x[1] = receiver;
+    cpu.x[1] = env.jni_ref_for_object(receiver);
     for (size_t i = 0; i < arg_count && i + 2 < 8; ++i) cpu.x[i + 2] = args[i];
     env.current_module = "Dalvik->ARM64 JNI";
+    const uint64_t receiver_in = receiver;
 #ifdef NA_HAS_DYNARMIC
     na::arm64::exec_dynarmic(env, cpu, 2'000'000);
 #else
     na::arm64::exec_env(env, cpu, 32768);
 #endif
     if (steps_out) *steps_out = cpu.steps_executed;
+    if (end_pc_out) *end_pc_out = cpu.pc;
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-arm64-jni-call] %s->%s receiver=0x%llx entry=0x%llx return=0x%llx steps=%u end=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx\n",
+                     class_name, method_name, static_cast<unsigned long long>(receiver_in),
+                     static_cast<unsigned long long>(address),
+                     static_cast<unsigned long long>(cpu.x[0]), cpu.steps_executed,
+                     static_cast<unsigned long long>(cpu.pc),
+                     static_cast<unsigned long long>(cpu.x[19]),
+                     static_cast<unsigned long long>(cpu.x[20]),
+                     static_cast<unsigned long long>(cpu.x[21]),
+                     static_cast<unsigned long long>(cpu.x[22]));
     return static_cast<int64_t>(cpu.x[0]);
 }

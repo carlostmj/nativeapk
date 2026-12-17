@@ -56,4 +56,4 @@ $env:Boost_INCLUDE_DIR = "C:\dev\boost\include"
 cargo build -p na-stub --release --target x86_64-pc-windows-gnu
 ```
 
-O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-arm64-jni-bridge-01` de `dist\Subway Surf.exe`. O runtime agora mapeia as 19 bibliotecas ARM64, aplica relocations e executa a chamada nativa `NativeLoader.load` dentro do guest Dynarmic. Ainda nao renderiza o jogo nem chega ao menu: faltam completar JNI_OnLoad/inicializacao de superfice e integrar o render Vulkan/GLES. A meta segue aberta; consulte [o status detalhado](docs/subway-surf-status.md).
+O APKM 3.73.0 normalizado esta embutido na build atual `2026.12.17-jni-localref-20` de `dist\Subway Surf.exe`. O runtime carrega as 19 bibliotecas ARM64, completa 10/10 chamadas `JNI_OnLoad` e executa `NativeLoader.load`; a chamada Unity `nativeRender` ainda trava em uma rotina ARM64 ao tentar incrementar uma referencia nula. A janela continua preta e o menu nao foi alcancado. A meta segue aberta; consulte [o status detalhado](docs/subway-surf-status.md).

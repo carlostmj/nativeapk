@@ -246,7 +246,8 @@ NaArm64GroupLoadReport na_native_load_arm64_group(const NaArm64LibraryInput* lib
 /** Calls a registered ARM64 guest JNI method using its shared guest runtime. */
 int64_t na_native_call_arm64_jni(const char* class_name, const char* method_name,
                                  uint64_t receiver, const uint64_t* args,
-                                 size_t arg_count, uint64_t* steps_out);
+                                 size_t arg_count, uint64_t* steps_out,
+                                 uint64_t* end_pc_out);
 
 /** Executa `ANativeActivity_onCreate` (e opcionalmente o ciclo de vida inicial) em um módulo ELF64 carregado. */
 NaNativeActivityReport na_native_run_native_activity(uint32_t module_id, uint8_t run_full_lifecycle);

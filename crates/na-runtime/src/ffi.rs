@@ -344,7 +344,7 @@ extern "C" {
     ) -> NaArm64GroupLoadReportRaw;
     fn na_native_call_arm64_jni(
         class_name: *const c_char, method_name: *const c_char, receiver: u64,
-        args: *const u64, arg_count: usize, steps_out: *mut u64,
+        args: *const u64, arg_count: usize, steps_out: *mut u64, end_pc_out: *mut u64,
     ) -> i64;
     fn na_native_run_native_activity(
         module_id: u32,
@@ -807,15 +807,16 @@ pub fn load_arm64_group(
     }
 }
 
-pub fn call_arm64_jni(class_name: &str, method_name: &str, receiver: u64, args: &[u64]) -> Option<(i64, u64)> {
+pub fn call_arm64_jni(class_name: &str, method_name: &str, receiver: u64, args: &[u64]) -> Option<(i64, u64, u64)> {
     let class_name = CString::new(class_name).ok()?;
     let method_name = CString::new(method_name).ok()?;
     let mut steps = 0;
+    let mut end_pc = 0;
     let value = unsafe {
         na_native_call_arm64_jni(class_name.as_ptr(), method_name.as_ptr(), receiver,
-            args.as_ptr(), args.len(), &mut steps)
+            args.as_ptr(), args.len(), &mut steps, &mut end_pc)
     };
-    (steps > 0).then_some((value, steps))
+    (steps > 0).then_some((value, steps, end_pc))
 }
 
 pub fn gl_attach_window(hwnd: *mut c_void) -> bool {
