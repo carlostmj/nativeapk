@@ -1,26 +1,27 @@
-# Subway Surfers: estado de execução
+# Subway Surfers: runtime status
 
-**Meta:** abrir o jogo até o menu principal e permitir jogar. A meta permanece aberta até isso ser confirmado numa execução real.
+**Goal:** reach the real main menu and make the game playable. Keep this goal open until verified in a live run.
 
-## Build atual
+## Current build
 
-- APK de trabalho: `samples/GameTeste.apk` (Subway Surfers 1.99.0, ABI x86/armeabi-v7a).
-- Executável de progresso: `dist/Subway Surf.exe`.
-- Identificador da build atual: `2026.12.17-progress-02` (também exibido no título da janela).
+- Working APK: `samples/com.kiloo.subwaysurf_1.100.0-1150_minAPI16(armeabi-v7a,x86)(nodpi)_apkmirror.com.apk` (Subway Surfers 1.100.0, x86/armeabi-v7a).
+- Progress executable: `dist\Subway Surf.exe`.
+- Build identifier: `2026.12.17-subway-1100-01` (also shown in the window title).
+- The supplied 3.73 file is an APKM containing `base.apk` and ARM64/ARMv7 splits, with no x86 split. This runtime does not translate ARMv7 yet.
 
-## O que já chega a executar
+## Runtime progress
 
-- Leitura do manifesto, ícone, nome, versão, DEX e assets do APK.
-- Execução do `onCreate` e carregamento das bibliotecas nativas x86.
-- Registro dos métodos JNI do Unity, inicialização JNI, criação da superfície e chamada de `UnityPlayer.nativeRender`.
-- Foram adicionadas compatibilidades para `vasprintf`, relógios Android, leitura/mapeamento de assets, caminhos do VFS e suporte a threads/descritores baixos.
+- Reads the manifest, icon, app name, version, DEX files, and APK assets.
+- Executes `onCreate` and loads the x86 native libraries.
+- Registers Unity JNI methods, initializes JNI, creates the surface, and calls `UnityPlayer.nativeRender`.
+- Compatibility support has been added for `vasprintf`, Android clocks, asset reads and mappings, VFS paths, threads, and low file descriptors.
 
-## Bloqueio atual
+## Current blocker
 
-O Mono ainda falha ao inicializar/verificar `mscorlib.dll`. O APK entrega o assembly completo (1.719.808 bytes) e a tabela `TypeDef` está mapeada, mas o Mono tenta consultar uma linha através de uma entrada nula de metadados e o processo termina com acesso inválido. Por isso, a janela de resumo não é o menu do jogo e a execução não é jogável.
+Mono still fails while initializing or verifying `mscorlib.dll`. APK 1.100 supplies the complete assembly (1,719,808 bytes; one `Module` row and 1,167 `TypeDef` rows). The access violation occurs in Mono's verification path when it tries to query token `0x00000002` (row 2 of the `Module` table, which does not exist). The source of this token is not known yet; current evidence does not establish whether it comes from the parser, VFS, or a race. APK 1.99 fails at the same point. The summary window is not the game menu.
 
-As tentativas com limites menores de descritores, relógio Android e recuperação experimental desse acesso não resolveram a falha. A recuperação foi removida da build atual. O próximo trabalho deve rastrear por que a verificação do Mono solicita o índice inválido e, depois, continuar com os subsistemas Unity que ainda faltarem (JNI, EGL/GLES, áudio, entrada e armazenamento) até o menu real.
+Attempts involving lower descriptor limits, clock compatibility, and experimental access-violation recovery did not fix the failure. Recovery code was removed. Next, trace where the invalid token originates, then implement any remaining Unity subsystems (JNI, EGL/GLES, audio, input, and storage) needed to reach the real menu.
 
-## Validação
+## Verification requirement
 
-Não marcar a meta como concluída por `onCreate`, `nativeRender` ou janela aberta. A confirmação exige ver o menu principal do Subway Surfers e interagir com o jogo.
+Do not mark the goal complete based on `onCreate`, `nativeRender`, or an open window. Completion requires seeing the Subway Surfers main menu and interacting with the game.

@@ -19,11 +19,17 @@
 #include <atomic>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <zlib.h>
 #if defined(_WIN32)
 #include <malloc.h>
+#else
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -650,6 +656,9 @@ NA_SYSV_ABI int shim_gettimeofday(GuestTimeval32* value, void*) {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
     value->seconds = static_cast<int32_t>(micros / 1000000);
     value->microseconds = static_cast<int32_t>(micros % 1000000);
+    static std::atomic<int> trace_count{0};
+    if (std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 8)
+        std::fprintf(stderr, "[na-time] gettimeofday -> %d.%06d\n", value->seconds, value->microseconds);
     return 0;
 }
 NA_SYSV_ABI int shim_clock_gettime(int clock_id, GuestTimespec32* value) {
@@ -674,6 +683,40 @@ NA_SYSV_ABI int32_t shim_time(int32_t* output) {
         std::chrono::system_clock::now().time_since_epoch()).count());
     if (output) *output = seconds;
     return seconds;
+}
+NA_SYSV_ABI int32_t shim_getpid() {
+#if defined(_WIN32)
+    return static_cast<int32_t>(::GetCurrentProcessId());
+#else
+    return static_cast<int32_t>(::getpid());
+#endif
+}
+NA_SYSV_ABI int32_t shim_gettid() {
+#if defined(_WIN32)
+    return static_cast<int32_t>(::GetCurrentThreadId());
+#elif defined(__linux__)
+    return static_cast<int32_t>(::syscall(SYS_gettid));
+#else
+    return static_cast<int32_t>(reinterpret_cast<uintptr_t>(std::this_thread::get_id()));
+#endif
+}
+NA_SYSV_ABI int shim_sched_yield() {
+    std::this_thread::yield();
+    return 0;
+}
+NA_SYSV_ABI int shim_usleep(uint32_t microseconds) {
+    std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+    return 0;
+}
+NA_SYSV_ABI int shim_nanosleep(const GuestTimespec32* request, GuestTimespec32* remaining) {
+    if (!request || request->seconds < 0 || request->nanoseconds < 0 || request->nanoseconds >= 1000000000) {
+        g_dummy_errno = 22;
+        return -1;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(request->seconds) +
+                                std::chrono::nanoseconds(request->nanoseconds));
+    if (remaining) *remaining = {0, 0};
+    return 0;
 }
 #if defined(_WIN32)
 void* shim_mmap_common(void* hint, size_t length, int prot, int flags, int fd, int64_t offset) {
@@ -826,87 +869,10 @@ NA_SYSV_ABI int shim_android_log_print(int prio, const char* tag, const char* fm
 }
 
 NA_SYSV_ABI void* shim_dlopen(const char* name, int) { return na_native_dlopen(name); }
-uintptr_t g_mono_jit_init_version = 0;
-uintptr_t g_mono_set_assemblies_path = 0;
-uintptr_t g_mono_set_dirs = 0;
-uintptr_t g_mono_set_data_dir = 0;
-uintptr_t g_mono_config_parse = 0;
-NA_SYSV_ABI void* shim_mono_jit_init_version(const char* domain_name, const char* runtime_version) {
-    if (std::getenv("NA_TRACE_NATIVE")) {
-        std::fprintf(stderr, "[na-mono] mono_jit_init_version domain=%p:%s runtime=%p:%s caller=%p\n",
-            static_cast<const void*>(domain_name),
-            reinterpret_cast<uintptr_t>(domain_name) < 0x10000u ? "<invalid>" : domain_name,
-            static_cast<const void*>(runtime_version),
-            reinterpret_cast<uintptr_t>(runtime_version) < 0x10000u ? "<invalid>" : runtime_version,
-            __builtin_return_address(0));
-        na_native_trace_guest_address(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    }
-    using InitFn = void*(NA_SYSV_ABI*)(const char*, const char*);
-    return reinterpret_cast<InitFn>(g_mono_jit_init_version)(domain_name, runtime_version);
-}
-NA_SYSV_ABI void shim_mono_set_assemblies_path(const char* paths) {
-    if (std::getenv("NA_TRACE_NATIVE")) {
-        std::fprintf(stderr, "[na-mono] mono_set_assemblies_path paths=%p:%s caller=%p\n",
-            static_cast<const void*>(paths), reinterpret_cast<uintptr_t>(paths) < 0x10000u ? "<invalid>" : paths,
-            __builtin_return_address(0));
-        na_native_trace_guest_address(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    }
-    using SetFn = void(NA_SYSV_ABI*)(const char*);
-    reinterpret_cast<SetFn>(g_mono_set_assemblies_path)(paths);
-}
-NA_SYSV_ABI void shim_mono_set_dirs(const char* assembly_dir, const char* config_dir) {
-    if (std::getenv("NA_TRACE_NATIVE"))
-        std::fprintf(stderr, "[na-mono] mono_set_dirs assembly=%p:%s config=%p:%s caller=%p\n",
-            static_cast<const void*>(assembly_dir), reinterpret_cast<uintptr_t>(assembly_dir) < 0x10000u ? "<invalid>" : assembly_dir,
-            static_cast<const void*>(config_dir), reinterpret_cast<uintptr_t>(config_dir) < 0x10000u ? "<invalid>" : config_dir,
-            __builtin_return_address(0));
-    using SetFn = void(NA_SYSV_ABI*)(const char*, const char*);
-    reinterpret_cast<SetFn>(g_mono_set_dirs)(assembly_dir, config_dir);
-}
-NA_SYSV_ABI void shim_mono_set_data_dir(const char* data_dir) {
-    if (std::getenv("NA_TRACE_NATIVE"))
-        std::fprintf(stderr, "[na-mono] mono_set_data_dir path=%p:%s caller=%p\n",
-            static_cast<const void*>(data_dir), reinterpret_cast<uintptr_t>(data_dir) < 0x10000u ? "<invalid>" : data_dir,
-            __builtin_return_address(0));
-    using SetFn = void(NA_SYSV_ABI*)(const char*);
-    reinterpret_cast<SetFn>(g_mono_set_data_dir)(data_dir);
-}
-NA_SYSV_ABI void shim_mono_config_parse(const char* config_path) {
-    if (std::getenv("NA_TRACE_NATIVE"))
-        std::fprintf(stderr, "[na-mono] mono_config_parse path=%p:%s caller=%p\n",
-            static_cast<const void*>(config_path), reinterpret_cast<uintptr_t>(config_path) < 0x10000u ? "<invalid>" : config_path,
-            __builtin_return_address(0));
-    using ParseFn = void(NA_SYSV_ABI*)(const char*);
-    reinterpret_cast<ParseFn>(g_mono_config_parse)(config_path);
-}
 NA_SYSV_ABI void* shim_dlsym(void* handle, const char* name) {
     if (!name) return nullptr;
-    if (handle) {
-        const auto address = na_native_dlsym(handle, name);
-        if (std::getenv("NA_TRACE_NATIVE") && std::strncmp(name, "mono_", 5) == 0)
-            std::fprintf(stderr, "[na-dlsym] %s -> %p\n", name, reinterpret_cast<void*>(static_cast<uintptr_t>(address)));
-        if (address && std::strcmp(name, "mono_jit_init_version") == 0) {
-            g_mono_jit_init_version = static_cast<uintptr_t>(address);
-            return reinterpret_cast<void*>(&shim_mono_jit_init_version);
-        }
-        if (address && std::strcmp(name, "mono_set_assemblies_path_null_separated") == 0) {
-            g_mono_set_assemblies_path = static_cast<uintptr_t>(address);
-            return reinterpret_cast<void*>(&shim_mono_set_assemblies_path);
-        }
-        if (address && std::strcmp(name, "mono_set_dirs") == 0) {
-            g_mono_set_dirs = static_cast<uintptr_t>(address);
-            return reinterpret_cast<void*>(&shim_mono_set_dirs);
-        }
-        if (address && std::strcmp(name, "mono_unity_set_data_dir") == 0) {
-            g_mono_set_data_dir = static_cast<uintptr_t>(address);
-            return reinterpret_cast<void*>(&shim_mono_set_data_dir);
-        }
-        if (address && std::strcmp(name, "mono_config_parse") == 0) {
-            g_mono_config_parse = static_cast<uintptr_t>(address);
-            return reinterpret_cast<void*>(&shim_mono_config_parse);
-        }
-        return reinterpret_cast<void*>(address);
-    }
+    if (handle)
+        return reinterpret_cast<void*>(na_native_dlsym(handle, name));
     return na::bionic::resolve_symbol(name).address;
 }
 NA_SYSV_ABI int shim_dlclose(void*) { return 0; }
@@ -1128,8 +1094,16 @@ NA_SYSV_ABI int shim_pthread_cond_timedwait(void* cond, void* mutex, const int32
         const int64_t millis = seconds * 1000 + deadline[1] / 1000000;
         timeout = millis <= 0 ? 0 : static_cast<DWORD>(std::min<int64_t>(millis, MAXDWORD - 1));
     }
-    if (::SleepConditionVariableCS(&c->condition, &m->lock, timeout)) return 0;
-    return ::GetLastError() == ERROR_TIMEOUT ? 110 : 22;
+    const BOOL woke = ::SleepConditionVariableCS(&c->condition, &m->lock, timeout);
+    const DWORD error = woke ? ERROR_SUCCESS : ::GetLastError();
+    static std::atomic<int> trace_count{0};
+    if (std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 16)
+        std::fprintf(stderr, "[na-time] cond_timedwait deadline=%d.%09d timeout=%lu result=%s error=%lu\n",
+                     deadline ? deadline[0] : -1, deadline ? deadline[1] : -1,
+                     static_cast<unsigned long>(timeout), woke ? "wake" : "timeout",
+                     static_cast<unsigned long>(error));
+    if (woke) return 0;
+    return error == ERROR_TIMEOUT ? 110 : 22;
 }
 NA_SYSV_ABI int shim_pthread_mutexattr_init(void* attr) { return attr ? 0 : 22; }
 NA_SYSV_ABI int shim_pthread_mutexattr_destroy(void*) { return 0; }
@@ -1232,6 +1206,10 @@ NA_SYSV_ABI int shim_pthread_key_create(uint32_t* key, PthreadKeyDestructor dest
         g_pthread_key_destructors[created] = destructor;
     }
     *key = created;
+    static std::atomic<int> trace_count{0};
+    if (std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 16)
+        std::fprintf(stderr, "[na-thread] pthread_key_create key=%u destructor=%p\n",
+                     created, reinterpret_cast<void*>(destructor));
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_key_delete(uint32_t key) {
@@ -1254,6 +1232,10 @@ NA_SYSV_ABI int shim_pthread_setspecific(uint32_t key, const void* value) {
 }
 NA_SYSV_ABI int shim_pthread_once(int* ctrl, void(NA_SYSV_ABI *init_fn)()) {
     if (!ctrl) return 22;
+    static std::atomic<int> trace_count{0};
+    const bool trace = std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 24;
+    if (trace) std::fprintf(stderr, "[na-thread] pthread_once ctrl=%p state=%d init=%p\n",
+                            static_cast<void*>(ctrl), *ctrl, reinterpret_cast<void*>(init_fn));
     std::shared_ptr<std::once_flag> once;
     {
         std::lock_guard lock(g_guest_once_mutex);
@@ -1266,6 +1248,8 @@ NA_SYSV_ABI int shim_pthread_once(int* ctrl, void(NA_SYSV_ABI *init_fn)()) {
             if (init_fn) init_fn();
             *ctrl = 1;
         });
+        if (trace) std::fprintf(stderr, "[na-thread] pthread_once done ctrl=%p state=%d\n",
+                                static_cast<void*>(ctrl), *ctrl);
         return 0;
     } catch (...) {
         return 22;
@@ -1373,6 +1357,11 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("gettimeofday", &shim_gettimeofday, Io),
     SYM_ENTRY("clock_gettime", &shim_clock_gettime, Io),
     SYM_ENTRY("time", &shim_time, Io),
+    SYM_ENTRY("getpid", &shim_getpid, Threading),
+    SYM_ENTRY("gettid", &shim_gettid, Threading),
+    SYM_ENTRY("sched_yield", &shim_sched_yield, Threading),
+    SYM_ENTRY("usleep", &shim_usleep, Threading),
+    SYM_ENTRY("nanosleep", &shim_nanosleep, Threading),
     SYM_ENTRY("open", &shim_open, Io),
     SYM_ENTRY("open64", &shim_open, Io),
     SYM_ENTRY("__open_2", &shim_open, Io),
