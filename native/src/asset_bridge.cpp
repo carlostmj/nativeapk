@@ -33,6 +33,16 @@ AssetRegistry& registry() {
     return r;
 }
 
+std::string normalize_asset_path(std::string_view path) {
+    std::string normalized(path);
+    std::replace(normalized.begin(), normalized.end(), '\\', '/');
+    if (const auto archive = normalized.find("!/"); archive != std::string::npos)
+        normalized.erase(0, archive + 2);
+    while (!normalized.empty() && normalized.front() == '/') normalized.erase(0, 1);
+    if (normalized.starts_with("assets/")) normalized.erase(0, 7);
+    return normalized;
+}
+
 void* impl_open_asset(const char* filename) noexcept {
     if (!filename) return nullptr;
     try {
@@ -145,7 +155,7 @@ void register_asset(const char* path, const uint8_t* data, size_t len) noexcept 
     try {
         auto& reg = registry();
         std::lock_guard lock(reg.mu);
-        reg.files[path] = std::vector<uint8_t>(data, data + len);
+        reg.files[normalize_asset_path(path)] = std::vector<uint8_t>(data, data + len);
     } catch (...) {
     }
 }
@@ -172,12 +182,7 @@ uint32_t asset_count() noexcept {
 bool copy_asset(const char* path, std::vector<uint8_t>& bytes) noexcept {
     if (!path) return false;
     try {
-        std::string normalized(path);
-        std::replace(normalized.begin(), normalized.end(), '\\', '/');
-        if (const auto archive = normalized.find("!/"); archive != std::string::npos)
-            normalized.erase(0, archive + 2);
-        while (!normalized.empty() && normalized.front() == '/') normalized.erase(0, 1);
-        if (normalized.starts_with("assets/")) normalized.erase(0, 7);
+        const auto normalized = normalize_asset_path(path);
 
         auto& reg = registry();
         std::lock_guard lock(reg.mu);
