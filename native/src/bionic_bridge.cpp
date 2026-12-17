@@ -658,6 +658,14 @@ NA_SYSV_ABI long shim_sysconf(int name) {
         if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] sysconf(_SC_PAGESIZE) -> 4096\n");
         return 4096;
     }
+    // Bionic assigns _SC_OPEN_MAX the value 11. Mono uses this query to size
+    // its descriptor bookkeeping. POSIX uses -1 to mean "no fixed limit";
+    // that is not a useful answer for an APK runtime and can produce an
+    // unbounded descriptor table. Model Android's normal per-process limit.
+    if (name == 11) {
+        if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-native] sysconf(_SC_OPEN_MAX) -> 1024\n");
+        return 1024;
+    }
     return -1;
 }
 struct GuestTimeval32 { int32_t seconds; int32_t microseconds; };
