@@ -778,6 +778,15 @@ impl DalvikVm {
         {
             if let Some(DalvikValue::Object { id, class_name }) = call_args.first() {
                 if self.started_threads.insert(*id) {
+                    if let HostCallOutcome::Handled(value) = bridge.on_invoke_with_arrays(
+                        kind,
+                        &method_meta.class_type,
+                        &method_meta.name,
+                        call_args,
+                        &mut self.arrays,
+                    ) {
+                        return Ok(value);
+                    }
                     let (run_method, _) = resolve_method_in_pool(
                         dex_pool,
                         cur_dex,

@@ -29,6 +29,26 @@ impl AndroidFrameworkBridge {
     pub fn ui_elements(&self) -> &[RenderedUiElement] {
         &self.framework.ui_elements
     }
+
+    fn start_unity_thread(&mut self, class_desc: &str, method_name: &str, args: &[DalvikValue]) -> Option<HostCallOutcome> {
+        if method_name != "start"
+            || !(class_desc == "Ljava/lang/Thread;"
+                || class_desc.starts_with("Lcom/unity3d/player/UnityPlayer$"))
+        {
+            return None;
+        }
+        if let Some(DalvikValue::Object { class_name, .. }) = args.first() {
+            if class_name.starts_with("Lcom/unity3d/player/UnityPlayer$") {
+                if !self.context.pending_runnables.contains(&args[0]) {
+                    self.context.pending_runnables.push(args[0].clone());
+                }
+                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                    eprintln!("[na-thread] Unity Thread.start queued {}.run", class_name);
+                }
+            }
+        }
+        Some(HostCallOutcome::Handled(DalvikValue::Void))
+    }
 }
 
 impl DalvikHostBridge for AndroidFrameworkBridge {
@@ -43,6 +63,9 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         method_name: &str,
         args: &[DalvikValue],
     ) -> HostCallOutcome {
+        if let Some(result) = self.start_unity_thread(class_desc, method_name, args) {
+            return result;
+        }
         if std::env::var_os("NA_TRACE_NATIVE").is_some()
             && (class_desc.contains("NativeLoader")
                 || (class_desc == "Ljava/lang/System;" && matches!(method_name, "load" | "loadLibrary")))
@@ -90,6 +113,9 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         args: &[DalvikValue],
         arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
     ) -> HostCallOutcome {
+        if let Some(result) = self.start_unity_thread(class_desc, method_name, args) {
+            return result;
+        }
         if class_desc == "Lcom/unity3d/player/NativeLoader;" && method_name == "load" {
             let loaded = self.framework.load_unity_native_libraries();
             if std::env::var_os("NA_TRACE_NATIVE").is_some() {
@@ -418,6 +444,9 @@ impl DalvikSession {
         let DalvikValue::Object { class_name, .. } = receiver else {
             return Ok(DalvikValue::Void);
         };
+        if std::env::var_os("NA_TRACE_MESSAGES").is_some() {
+            eprintln!("[na-callback] {class_name}->{method_name} args={extra_args:?}");
+        }
         let Some((didx, method)) =
             find_method_across_dexes(&self.dexes, class_name, method_name)
         else {
