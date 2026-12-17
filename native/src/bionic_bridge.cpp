@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,13 @@ std::mutex g_guest_thread_attrs_mutex;
 std::unordered_map<const void*, std::pair<void*, size_t>> g_guest_thread_stacks;
 std::mutex g_guest_once_mutex;
 std::unordered_map<int*, std::shared_ptr<std::once_flag>> g_guest_once_flags;
+struct GuestCxaGuard {
+    std::condition_variable condition;
+    std::thread::id owner;
+    bool initializing = false;
+};
+std::mutex g_guest_cxa_guard_mutex;
+std::unordered_map<uint64_t*, std::unique_ptr<GuestCxaGuard>> g_guest_cxa_guards;
 std::mutex g_guest_threads_mutex;
 std::unordered_map<DWORD, HANDLE> g_guest_thread_handles;
 struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; std::string path; };
@@ -274,9 +282,13 @@ NA_SYSV_ABI int32_t shim_read(int fd, void* buffer, size_t count) {
     const size_t old_cursor = it->second.cursor;
     if (n) std::memcpy(buffer, it->second.bytes.data() + it->second.cursor, n);
     it->second.cursor += n;
-    if (std::getenv("NA_TRACE_NATIVE") && it->second.path.find("mscorlib.dll") != std::string::npos)
-        std::fprintf(stderr, "[na-vfs] read mscorlib fd=%d offset=%zu requested=%zu -> %zu total=%zu\n",
-                     fd, old_cursor, count, n, it->second.bytes.size());
+    if (std::getenv("NA_TRACE_NATIVE") && it->second.path.find("mscorlib.dll") != std::string::npos) {
+        uLong crc = ::crc32(0, Z_NULL, 0);
+        crc = ::crc32(crc, it->second.bytes.data(), static_cast<uInt>(it->second.bytes.size()));
+        std::fprintf(stderr,
+                     "[na-vfs] read mscorlib fd=%d offset=%zu requested=%zu -> %zu total=%zu crc32=%08lx\n",
+                     fd, old_cursor, count, n, it->second.bytes.size(), static_cast<unsigned long>(crc));
+    }
     if (std::getenv("NA_TRACE_NATIVE") && is_android_obb_path(it->second.path.c_str()))
         std::fprintf(stderr, "[na-vfs] read %s fd=%d offset=%zu requested=%zu -> %zu\n",
                      it->second.path.c_str(), fd, old_cursor, count, n);
@@ -783,6 +795,45 @@ NA_SYSV_ABI int shim_mprotect(void* address, size_t length, int prot) {
     DWORD old_protection = 0;
     return ::VirtualProtect(address, length, protection, &old_protection) ? 0 : -1;
 }
+NA_SYSV_ABI void* shim_mremap(void* old_address, size_t old_size, size_t new_size, int flags) {
+    constexpr int kMremapMayMove = 1;
+    constexpr int kMremapFixed = 2;
+    constexpr size_t page = 4096;
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-memory] mremap request %p %zu -> %zu flags=0x%x\n",
+                     old_address, old_size, new_size, flags);
+    if (!old_address || old_size == 0 || new_size == 0 || (flags & kMremapFixed) != 0) {
+        g_dummy_errno = 22;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    }
+    if ((flags & kMremapMayMove) == 0) {
+        g_dummy_errno = 12;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    }
+    MEMORY_BASIC_INFORMATION region{};
+    if (::VirtualQuery(old_address, &region, sizeof(region)) != sizeof(region) ||
+        new_size > SIZE_MAX - (page - 1)) {
+        g_dummy_errno = 12;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    }
+    const size_t rounded = (new_size + page - 1) & ~(page - 1);
+    void* replacement = ::VirtualAlloc(nullptr, rounded, MEM_RESERVE | MEM_COMMIT, region.Protect);
+    if (!replacement) {
+        g_dummy_errno = 12;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    }
+    std::memcpy(replacement, old_address, std::min(old_size, new_size));
+    if (!::VirtualFree(old_address, 0, MEM_RELEASE)) {
+        ::VirtualFree(replacement, 0, MEM_RELEASE);
+        g_dummy_errno = 22;
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
+    }
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-memory] mremap %p %zu -> %p %zu flags=0x%x\n",
+                     old_address, old_size, replacement, new_size, flags);
+    return replacement;
+}
+NA_SYSV_ABI int shim_madvise(void*, size_t, int) { return 0; }
 #endif
 NA_SYSV_ABI int shim_vsnprintf(char* buf, size_t sz, const char* fmt, va_list ap) {
     return std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
@@ -940,8 +991,16 @@ NA_SYSV_ABI int shim_pthread_create(void** thread, const void* attr,
         return static_cast<int>(::GetLastError());
     }
     if (std::getenv("NA_TRACE_NATIVE"))
-        std::fprintf(stderr, "[na-thread] pthread_create start=%p arg=%p handle=%p\n",
-                     reinterpret_cast<void*>(entry), argument, static_cast<void*>(handle));
+    {
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        const auto* code = reinterpret_cast<const uint8_t*>(entry);
+        std::fprintf(stderr,
+                     "[na-thread] pthread_create start=%p arg=%p caller=%p handle=%p code=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                     reinterpret_cast<void*>(entry), argument, reinterpret_cast<void*>(caller),
+                     static_cast<void*>(handle), code[0], code[1], code[2], code[3],
+                     code[4], code[5], code[6], code[7]);
+        na_native_trace_guest_address(caller);
+    }
     return 0;
 }
 
@@ -1233,9 +1292,14 @@ NA_SYSV_ABI int shim_pthread_setspecific(uint32_t key, const void* value) {
 NA_SYSV_ABI int shim_pthread_once(int* ctrl, void(NA_SYSV_ABI *init_fn)()) {
     if (!ctrl) return 22;
     static std::atomic<int> trace_count{0};
-    const bool trace = std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 24;
-    if (trace) std::fprintf(stderr, "[na-thread] pthread_once ctrl=%p state=%d init=%p\n",
-                            static_cast<void*>(ctrl), *ctrl, reinterpret_cast<void*>(init_fn));
+    const bool trace = std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 128;
+    const uintptr_t caller = trace ? reinterpret_cast<uintptr_t>(__builtin_return_address(0)) : 0;
+    if (trace) {
+        std::fprintf(stderr, "[na-thread] pthread_once ctrl=%p state=%d init=%p caller=%p\n",
+                     static_cast<void*>(ctrl), *ctrl, reinterpret_cast<void*>(init_fn),
+                     reinterpret_cast<void*>(caller));
+        na_native_trace_guest_address(caller);
+    }
     std::shared_ptr<std::once_flag> once;
     {
         std::lock_guard lock(g_guest_once_mutex);
@@ -1271,13 +1335,57 @@ NA_SYSV_ABI double shim_ceil(double x) { return std::ceil(x); }
 NA_SYSV_ABI int shim_cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 NA_SYSV_ABI void shim_cxa_finalize(void*) {}
 NA_SYSV_ABI int shim_cxa_guard_acquire(uint64_t* g) {
-    if (g && *g == 0) {
-        *g = 1;
-        return 1;
+    if (!g) return 0;
+    static std::atomic<int> trace_count{0};
+    const bool trace = std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 16;
+    std::unique_lock lock(g_guest_cxa_guard_mutex);
+    auto& slot = g_guest_cxa_guards[g];
+    if (!slot) slot = std::make_unique<GuestCxaGuard>();
+    GuestCxaGuard& state = *slot;
+    if ((*g & 0xffu) != 0) {
+        if (trace) std::fprintf(stderr, "[na-cxx] guard_acquire %p initialized\n", static_cast<void*>(g));
+        return 0;
     }
-    return 0;
+    while (state.initializing) {
+        if (state.owner == std::this_thread::get_id()) {
+            if (trace) std::fprintf(stderr, "[na-cxx] guard_acquire %p recursive\n", static_cast<void*>(g));
+            return 0;
+        }
+        state.condition.wait(lock);
+        if ((*g & 0xffu) != 0) return 0;
+    }
+    state.initializing = true;
+    state.owner = std::this_thread::get_id();
+    *g = (*g & ~uint64_t{0xff00}) | uint64_t{0x100};
+    if (trace) std::fprintf(stderr, "[na-cxx] guard_acquire %p initialize\n", static_cast<void*>(g));
+    return 1;
 }
-NA_SYSV_ABI void shim_cxa_guard_release(uint64_t*) {}
+NA_SYSV_ABI void shim_cxa_guard_release(uint64_t* g) {
+    if (!g) return;
+    static std::atomic<int> trace_count{0};
+    const bool trace = std::getenv("NA_TRACE_NATIVE") && trace_count.fetch_add(1) < 16;
+    std::lock_guard lock(g_guest_cxa_guard_mutex);
+    const auto it = g_guest_cxa_guards.find(g);
+    if (it == g_guest_cxa_guards.end()) {
+        *g = (*g & ~uint64_t{0xff00}) | uint64_t{1};
+        return;
+    }
+    it->second->initializing = false;
+    it->second->owner = {};
+    *g = (*g & ~uint64_t{0xff00}) | uint64_t{1};
+    if (trace) std::fprintf(stderr, "[na-cxx] guard_release %p\n", static_cast<void*>(g));
+    it->second->condition.notify_all();
+}
+NA_SYSV_ABI void shim_cxa_guard_abort(uint64_t* g) {
+    if (!g) return;
+    std::lock_guard lock(g_guest_cxa_guard_mutex);
+    const auto it = g_guest_cxa_guards.find(g);
+    if (it == g_guest_cxa_guards.end()) return;
+    it->second->initializing = false;
+    it->second->owner = {};
+    *g &= ~uint64_t{0xff00};
+    it->second->condition.notify_all();
+}
 
 NA_SYSV_ABI int32_t shim_native_window_width(void*) { return 820; }
 NA_SYSV_ABI int32_t shim_native_window_height(void*) { return 540; }
@@ -1382,6 +1490,8 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("mmap64", &shim_mmap64, Memory),
     SYM_ENTRY("munmap", &shim_munmap, Memory),
     SYM_ENTRY("mprotect", &shim_mprotect, Memory),
+    SYM_ENTRY("mremap", &shim_mremap, Memory),
+    SYM_ENTRY("madvise", &shim_madvise, Memory),
 #endif
     SYM_ENTRY("vsnprintf", &shim_vsnprintf, Io),
     SYM_ENTRY("snprintf", &shim_snprintf, Io),
@@ -1463,6 +1573,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("__cxa_finalize", &shim_cxa_finalize, CxxAbi),
     SYM_ENTRY("__cxa_guard_acquire", &shim_cxa_guard_acquire, CxxAbi),
     SYM_ENTRY("__cxa_guard_release", &shim_cxa_guard_release, CxxAbi),
+    SYM_ENTRY("__cxa_guard_abort", &shim_cxa_guard_abort, CxxAbi),
 
     SYM_ENTRY("ANativeWindow_getWidth", &shim_native_window_width, GraphicsStub),
     SYM_ENTRY("ANativeWindow_getHeight", &shim_native_window_height, GraphicsStub),

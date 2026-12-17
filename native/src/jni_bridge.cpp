@@ -117,6 +117,27 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
             std::fwprintf(stderr, L"[na-native] fault module=%ls base=%p\n", module_path, fault_module);
         }
         if (info->ContextRecord) {
+#if defined(_M_IX86) || defined(__i386__)
+            auto read_guest_u32 = [](uintptr_t address, uint32_t* value) noexcept {
+                MEMORY_BASIC_INFORMATION region{};
+                if (!value || !address || ::VirtualQuery(reinterpret_cast<const void*>(address),
+                                                          &region, sizeof(region)) != sizeof(region) ||
+                    region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+                    return false;
+                *value = *reinterpret_cast<const uint32_t*>(address);
+                return true;
+            };
+            const uintptr_t table_slot = static_cast<uintptr_t>(info->ContextRecord->Ebx) - 0x214u;
+            uint32_t table_array = 0;
+            uint32_t entries[4]{};
+            const bool have_array = read_guest_u32(table_slot, &table_array);
+            if (have_array && table_array >= 0x10000u)
+                for (uint32_t i = 0; i < 4; ++i) read_guest_u32(table_array + i * 4, &entries[i]);
+            std::fprintf(stderr,
+                         "[na-metadata] table_slot=%08lx array=%08x entries=%08x,%08x,%08x,%08x\n",
+                         static_cast<unsigned long>(table_slot), table_array,
+                         entries[0], entries[1], entries[2], entries[3]);
+#endif
             const auto* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Esp);
             std::fprintf(stderr, "[na-native] fault registers eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx stack=",
                          static_cast<unsigned long>(info->ContextRecord->Eax),
@@ -127,10 +148,10 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
                          static_cast<unsigned long>(info->ContextRecord->Edi),
                          static_cast<unsigned long>(info->ContextRecord->Ebp),
                          static_cast<unsigned long>(info->ContextRecord->Esp));
-            for (int i = 0; i < 32; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
+            for (int i = 0; i < 128; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
             std::fprintf(stderr, "\n");
             na_native_trace_guest_address(pc);
-            for (int i = 0; i < 32; ++i) na_native_trace_guest_address(stack[i]);
+            for (int i = 0; i < 128; ++i) na_native_trace_guest_address(stack[i]);
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
