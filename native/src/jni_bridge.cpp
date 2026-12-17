@@ -118,11 +118,13 @@ LONG CALLBACK trace_native_exception(PEXCEPTION_POINTERS info) noexcept {
         }
         if (info->ContextRecord) {
             const auto* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Esp);
-            std::fprintf(stderr, "[na-native] fault registers eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx ebp=%08lx esp=%08lx stack=",
+            std::fprintf(stderr, "[na-native] fault registers eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx stack=",
                          static_cast<unsigned long>(info->ContextRecord->Eax),
                          static_cast<unsigned long>(info->ContextRecord->Ebx),
                          static_cast<unsigned long>(info->ContextRecord->Ecx),
                          static_cast<unsigned long>(info->ContextRecord->Edx),
+                         static_cast<unsigned long>(info->ContextRecord->Esi),
+                         static_cast<unsigned long>(info->ContextRecord->Edi),
                          static_cast<unsigned long>(info->ContextRecord->Ebp),
                          static_cast<unsigned long>(info->ContextRecord->Esp));
             for (int i = 0; i < 32; ++i) std::fprintf(stderr, "%s%08lx", i ? "," : "", static_cast<unsigned long>(stack[i]));
