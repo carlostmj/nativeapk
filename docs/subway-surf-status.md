@@ -9,6 +9,8 @@
 - Progress executable: `dist\Subway Surf.exe`.
 - Build identifier: `2026.12.17-apkm-windowmetrics-01` (also shown in the window title).
 - The 3.73 APKM is normalized by combining its base APK and native-library splits. The resulting app metadata and DEX are read, and its Java `onCreate` now advances past the `WindowMetrics` query.
+- A separate Android Emulator 37.3.10 setup is installed for runtime comparison: Android 11 / API 30, Google APIs, x86_64 image, with ARM ABIs listed by the image. WHPX has been enabled in Windows; a reboot is still pending before hardware-accelerated boot can be checked.
+- `dist\Iniciar Subway Surf 3.73 (Android 11).bat` starts that AVD, extracts `base.apk` plus the ARM64 split from the APKM, installs them, and launches the game. This is a validation harness, not proof that the NativeAPK executable has started the game.
 
 ## Runtime progress
 
@@ -20,7 +22,7 @@
 
 ## Current blocker
 
-For the current 3.73 target, `NativeLoader.load` returns false because its available native libraries are ARM64/ARMv7, while the Windows runtime only loads x86/x86_64 machine code. There is no x86 split in this APKM. The current ARM64 interpreter is a bounded single-export experiment; it does not load and execute a dependency-linked Unity/IL2CPP process, and ARMv7 translation is also absent. Therefore no Unity renderer or real game menu appears. The launcher window is only a progress summary.
+For the current 3.73 target, `NativeLoader.load` returns false because its available native libraries are ARM64/ARMv7, while the Windows runtime only loads x86/x86_64 machine code. There is no x86 split in this APKM. The current ARM64 interpreter is a bounded single-export experiment; it does not load and execute a dependency-linked Unity/IL2CPP process, and ARMv7 translation is also absent. Therefore no Unity renderer or real game menu appears in `dist\Subway Surf.exe`; the launcher window is only a progress summary. Before the AVD test, the emulator refused to boot because Windows hardware virtualization was not enabled. WHPX is enabled now; its behavior after reboot and the game's menu remain unverified.
 
 The x86 comparison APK 1.100 still faults in Mono initialization after reading the complete `mscorlib.dll` (1,719,808 bytes; CRC32 `e62384f9`). Independent parsing confirms one `Module` row and 1,167 `TypeDef` rows, with no invalid direct metadata references or IL tokens. The faulting native helper receives lookup value `0x2` and dereferences a null table-map entry. The helper's exact data structure and the origin of that lookup value are not identified. A startup barrier held Mono's background verifier until `mono_jit_init_version` returned, but the main thread still faulted, so the race hypothesis is unsupported. APK 1.99 fails at the same point.
 
