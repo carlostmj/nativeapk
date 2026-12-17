@@ -53,6 +53,7 @@ struct JniRuntimeState {
     std::unordered_map<uintptr_t, std::string> classes;
     std::unordered_map<std::string, uint64_t> registered_natives;
     std::unordered_map<uintptr_t, std::string> strings;
+    std::unordered_map<uintptr_t, std::string> file_paths;
     std::unordered_map<uintptr_t, std::string> method_names;
     std::unordered_map<uintptr_t, std::string> method_signatures;
     std::unordered_map<uintptr_t, size_t> iterator_positions;
@@ -192,6 +193,25 @@ uintptr_t impl_new_opaque_handle(bool iterator = false) noexcept {
         if (iterator) st.iterator_positions.emplace(h, 0);
         return h;
     } catch (...) { return kJniOpaqueObject; }
+}
+
+void* impl_new_file_path(const char* path) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const uintptr_t handle = st.next_handle++;
+        st.file_paths[handle] = path ? path : "/data/user/0/com.kiloo.subwaysurf/files";
+        return reinterpret_cast<void*>(handle);
+    } catch (...) { return nullptr; }
+}
+
+std::string impl_file_path(void* file) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.file_paths.find(reinterpret_cast<uintptr_t>(file));
+        return it == st.file_paths.end() ? std::string{} : it->second;
+    } catch (...) { return {}; }
 }
 
 void* impl_new_object_array(int32_t length) noexcept {
@@ -335,6 +355,37 @@ void* impl_new_string_utf(const char* utf) noexcept {
     } catch (...) {
         return nullptr;
     }
+}
+
+void* impl_java_object_method_result(const std::string& name, void* receiver) noexcept {
+    if (name == "getPackageCodePath" || name == "getPackageResourcePath")
+        return impl_new_string_utf("/data/app/com.kiloo.subwaysurf/base.apk");
+    if (name == "getPackageName")
+        return impl_new_string_utf("com.kiloo.subwaysurf");
+    if (name == "getAbsolutePath" || name == "getCanonicalPath" || name == "getPath") {
+        auto path = impl_file_path(receiver);
+        if (path.empty()) path = "/data/user/0/com.kiloo.subwaysurf/files";
+        return impl_new_string_utf(path.c_str());
+    }
+    if (name == "getFilesDir")
+        return impl_new_file_path("/data/user/0/com.kiloo.subwaysurf/files");
+    if (name == "getCacheDir")
+        return impl_new_file_path("/data/user/0/com.kiloo.subwaysurf/cache");
+    if (name == "getCodeCacheDir")
+        return impl_new_file_path("/data/user/0/com.kiloo.subwaysurf/code_cache");
+    if (name == "getDataDir")
+        return impl_new_file_path("/data/user/0/com.kiloo.subwaysurf");
+    if (name == "getExternalFilesDir")
+        return impl_new_file_path("/storage/emulated/0/Android/data/com.kiloo.subwaysurf/files");
+    if (name == "getObbDir")
+        return impl_new_file_path("/storage/emulated/0/Android/obb/com.kiloo.subwaysurf");
+    if (name == "getObbDirs") {
+        void* array = impl_new_object_array(1);
+        if (array) impl_set_object_array_element(array, 0,
+            impl_new_file_path("/storage/emulated/0/Android/obb/com.kiloo.subwaysurf"));
+        return array;
+    }
+    return nullptr;
 }
 
 int32_t impl_get_string_utf_length(void* jstr) noexcept {
@@ -573,8 +624,9 @@ NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcep
 // Unity queries Android objects through JNI while rendering. The host runtime
 // keeps opaque non-null Java handles so native code can complete those queries;
 // actual app state remains in the Dalvik bridge.
-NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
+NA_SYSV_ABI void* jni_object_method(void*, void* receiver, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
+    if (void* result = impl_java_object_method_result(name, receiver)) return result;
     if (name == "findLibrary") {
         va_list args;
         va_start(args, method);
@@ -598,8 +650,9 @@ NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
     }
     return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
 }
-NA_SYSV_ABI void* jni_object_method_v(void*, void*, void* method, va_list args) noexcept {
+NA_SYSV_ABI void* jni_object_method_v(void*, void* receiver, void* method, va_list args) noexcept {
     const auto name = impl_method_name(method);
+    if (void* result = impl_java_object_method_result(name, receiver)) return result;
     if (name == "findLibrary") {
         va_list copy;
         va_copy(copy, args);
@@ -643,8 +696,9 @@ NA_SYSV_ABI void* jni_object_method_v(void*, void*, void* method, va_list args) 
     }
     return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
 }
-NA_SYSV_ABI void* jni_object_method_a(void*, void*, void* method, const void* values) noexcept {
+NA_SYSV_ABI void* jni_object_method_a(void*, void* receiver, void* method, const void* values) noexcept {
     const auto name = impl_method_name(method);
+    if (void* result = impl_java_object_method_result(name, receiver)) return result;
     if (name == "findLibrary" && values) {
         union JniValue { uint8_t z; int8_t b; uint16_t c; int16_t s; int32_t i; int64_t j; float f; double d; void* l; };
         const auto* args = static_cast<const JniValue*>(values);
