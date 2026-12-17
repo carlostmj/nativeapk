@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -17,10 +18,13 @@
 #include <atomic>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 #endif
 
 #if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
@@ -36,6 +40,224 @@ uint32_t g_android_page_size = 4096;
 uintptr_t g_stack_chk_guard = static_cast<uintptr_t>(0x5a17c0deu);
 std::atomic<uint32_t> g_next_pthread_key{1};
 thread_local std::unordered_map<uint32_t, void*> g_pthread_values;
+struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; };
+std::mutex g_guest_files_mutex;
+std::unordered_map<int, GuestFile> g_guest_files;
+std::atomic<int> g_next_guest_fd{0x6000};
+struct GuestSemaphore { HANDLE handle = nullptr; volatile LONG count = 0; };
+std::mutex g_guest_semaphores_mutex;
+std::unordered_map<void*, std::unique_ptr<GuestSemaphore>> g_guest_semaphores;
+
+GuestSemaphore* guest_semaphore(void* address, unsigned int initial_value = 0) {
+    if (!address) return nullptr;
+    std::lock_guard lock(g_guest_semaphores_mutex);
+    auto it = g_guest_semaphores.find(address);
+    if (it != g_guest_semaphores.end()) return it->second.get();
+    auto value = std::make_unique<GuestSemaphore>();
+    value->count = static_cast<LONG>(initial_value);
+    value->handle = ::CreateSemaphoreW(nullptr, static_cast<LONG>(initial_value), 0x7fffffff, nullptr);
+    if (!value->handle) return nullptr;
+    auto* result = value.get();
+    g_guest_semaphores.emplace(address, std::move(value));
+    return result;
+}
+
+const std::array<unsigned char, 257>& android_ctype_table() {
+    static const auto table = [] {
+        std::array<unsigned char, 257> result{};
+        for (int c = 0; c <= 255; ++c) {
+            unsigned char flags = 0;
+            if (c >= 'A' && c <= 'Z') flags |= 0x01;
+            if (c >= 'a' && c <= 'z') flags |= 0x02;
+            if (c >= '0' && c <= '9') flags |= 0x04;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') flags |= 0x08;
+            if ((c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
+                (c >= '[' && c <= '`') || (c >= '{' && c <= '~')) flags |= 0x10;
+            if (c < 0x20 || c == 0x7f) flags |= 0x20;
+            if (c == ' ' || c == '\t') flags |= 0x40;
+            if (c >= 0x80) flags |= 0x80;
+            result[static_cast<size_t>(c) + 1] = flags;
+        }
+        return result;
+    }();
+    return table;
+}
+
+const std::array<unsigned char, 257>& android_tolower_table() {
+    static const auto table = [] {
+        std::array<unsigned char, 257> result{};
+        for (int c = 0; c <= 255; ++c)
+            result[static_cast<size_t>(c) + 1] = static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+        return result;
+    }();
+    return table;
+}
+
+const unsigned char** android_ctype_pointer() {
+    static const unsigned char* pointer = android_ctype_table().data();
+    return &pointer;
+}
+
+const unsigned char** android_tolower_pointer() {
+    static const unsigned char* pointer = android_tolower_table().data();
+    return &pointer;
+}
+
+bool copy_guest_file(const char* path, std::vector<uint8_t>& bytes) {
+    if (!path) return false;
+    const std::string_view name(path);
+    static constexpr char cpuinfo[] =
+        "processor : 0\n"
+        "vendor_id : GenuineIntel\n"
+        "model name : NativeAPK x86 host\n"
+        "cpu family : 6\n"
+        "model : 158\n"
+        "stepping : 10\n"
+        "cpu MHz : 3000.000\n"
+        "flags : fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid pni ssse3 cx16 sse4_1 sse4_2 popcnt aes xsave avx f16c rdrand avx2\n";
+    if (name == "/proc/cpuinfo") {
+        bytes.assign(cpuinfo, cpuinfo + sizeof(cpuinfo) - 1);
+        return true;
+    }
+    if (name == "/proc/self/cmdline") {
+        static constexpr char cmdline[] = "com.kiloo.subwaysurf";
+        bytes.assign(cmdline, cmdline + sizeof(cmdline));
+        return true;
+    }
+    if (name == "/sys/devices/system/cpu/present"
+        || name == "/sys/devices/system/cpu/possible"
+        || name == "/sys/devices/system/cpu/online") {
+        static constexpr char cpu_range[] = "0-7\n";
+        bytes.assign(cpu_range, cpu_range + sizeof(cpu_range) - 1);
+        return true;
+    }
+    if (name == "/sys/devices/system/cpu/kernel_max") {
+        static constexpr char max_cpu[] = "7\n";
+        bytes.assign(max_cpu, max_cpu + sizeof(max_cpu) - 1);
+        return true;
+    }
+    return na::assets::copy_asset(path, bytes);
+}
+
+NA_SYSV_ABI int shim_open(const char* path, int flags, ...) {
+    std::vector<uint8_t> bytes;
+    if (copy_guest_file(path, bytes)) {
+        const int fd = g_next_guest_fd.fetch_add(1, std::memory_order_relaxed);
+        try {
+            std::lock_guard lock(g_guest_files_mutex);
+            g_guest_files.emplace(fd, GuestFile{std::move(bytes), 0});
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-vfs] open asset %s -> fd=%d\n", path, fd);
+            return fd;
+        } catch (...) {
+            g_dummy_errno = 12;
+            return -1;
+        }
+    }
+#if defined(_WIN32)
+    if (std::getenv("NA_TRACE_NATIVE") && path)
+        std::fprintf(stderr, "[na-vfs] open missing %s flags=0x%x\n", path, flags);
+    if (path) {
+        const int host_flags = (flags & 3) | _O_BINARY;
+        return ::_open(path, host_flags);
+    }
+    g_dummy_errno = 2;
+    return -1;
+#else
+    (void)flags;
+    return -1;
+#endif
+}
+
+NA_SYSV_ABI int32_t shim_read(int fd, void* buffer, size_t count) {
+    std::lock_guard lock(g_guest_files_mutex);
+    auto it = g_guest_files.find(fd);
+    if (it == g_guest_files.end()) {
+#if defined(_WIN32)
+        return ::_read(fd, buffer, static_cast<unsigned int>(count));
+#else
+        return -1;
+#endif
+    }
+    if (!buffer) { g_dummy_errno = 14; return -1; }
+    const size_t available = it->second.bytes.size() - std::min(it->second.cursor, it->second.bytes.size());
+    const size_t n = std::min(available, count);
+    if (n) std::memcpy(buffer, it->second.bytes.data() + it->second.cursor, n);
+    it->second.cursor += n;
+    return static_cast<int32_t>(n);
+}
+
+NA_SYSV_ABI int32_t shim_close(int fd) {
+    {
+        std::lock_guard lock(g_guest_files_mutex);
+        if (g_guest_files.erase(fd)) return 0;
+    }
+#if defined(_WIN32)
+    return ::_close(fd);
+#else
+    return -1;
+#endif
+}
+
+NA_SYSV_ABI int64_t shim_lseek64(int fd, int64_t offset, int origin) {
+    std::lock_guard lock(g_guest_files_mutex);
+    auto it = g_guest_files.find(fd);
+    if (it == g_guest_files.end()) {
+#if defined(_WIN32)
+        return ::_lseeki64(fd, offset, origin);
+#else
+        return -1;
+#endif
+    }
+    int64_t base = origin == 0 ? 0 : origin == 1 ? static_cast<int64_t>(it->second.cursor)
+        : origin == 2 ? static_cast<int64_t>(it->second.bytes.size()) : -1;
+    const int64_t target = base + offset;
+    if (base < 0 || target < 0 || static_cast<uint64_t>(target) > it->second.bytes.size()) return -1;
+    it->second.cursor = static_cast<size_t>(target);
+    return target;
+}
+NA_SYSV_ABI int32_t shim_lseek(int fd, int32_t offset, int origin) {
+    return static_cast<int32_t>(shim_lseek64(fd, offset, origin));
+}
+
+bool guest_asset_exists(const char* path, size_t* size = nullptr) {
+    std::vector<uint8_t> bytes;
+    if (!copy_guest_file(path, bytes)) return false;
+    if (size) *size = bytes.size();
+    return true;
+}
+NA_SYSV_ABI int shim_access(const char* path, int mode) {
+    if (guest_asset_exists(path)) return 0;
+#if defined(_WIN32)
+    return path ? ::_access(path, mode) : -1;
+#else
+    return -1;
+#endif
+}
+NA_SYSV_ABI int shim_stat(const char* path, void* out) {
+    size_t size = 0;
+    if (!out || !guest_asset_exists(path, &size)) return -1;
+    auto* bytes = static_cast<uint8_t*>(out);
+    std::memset(bytes, 0, 96);
+    const uint32_t mode = 0100444;
+    const uint32_t length = static_cast<uint32_t>(std::min<size_t>(size, 0xffffffffu));
+    std::memcpy(bytes + 16, &mode, sizeof(mode));
+    std::memcpy(bytes + 44, &length, sizeof(length));
+    return 0;
+}
+NA_SYSV_ABI int shim_fstat(int fd, void* out) {
+    if (!out) return -1;
+    std::lock_guard lock(g_guest_files_mutex);
+    auto it = g_guest_files.find(fd);
+    if (it == g_guest_files.end()) return -1;
+    auto* bytes = static_cast<uint8_t*>(out);
+    std::memset(bytes, 0, 96);
+    const uint32_t mode = 0100444;
+    const uint32_t length = static_cast<uint32_t>(std::min<size_t>(it->second.bytes.size(), 0xffffffffu));
+    std::memcpy(bytes + 16, &mode, sizeof(mode));
+    std::memcpy(bytes + 44, &length, sizeof(length));
+    return 0;
+}
 
 NA_SYSV_ABI void* shim_malloc(size_t sz) { return std::malloc(sz); }
 NA_SYSV_ABI void* shim_calloc(size_t n, size_t sz) { return std::calloc(n, sz); }
@@ -168,7 +390,23 @@ NA_SYSV_ABI int shim_vsnprintf(char* buf, size_t sz, const char* fmt, va_list ap
     return std::vsnprintf(buf, sz, fmt ? fmt : "", ap);
 }
 NA_SYSV_ABI void* shim_fopen(const char* path, const char* mode) {
-    return (path && mode) ? std::fopen(path, mode) : nullptr;
+    if (!path || !mode) return nullptr;
+    std::vector<uint8_t> bytes;
+    if (copy_guest_file(path, bytes)) {
+        std::FILE* file = std::tmpfile();
+        if (!file) return nullptr;
+        if (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
+            std::fclose(file);
+            return nullptr;
+        }
+        std::rewind(file);
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-vfs] fopen asset %s mode=%s\n", path, mode);
+        return file;
+    }
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-vfs] fopen host %s mode=%s\n", path, mode);
+    return std::fopen(path, mode);
 }
 NA_SYSV_ABI size_t shim_fread(void* ptr, size_t size, size_t nmemb, void* stream) {
     return stream ? std::fread(ptr, size, nmemb, static_cast<std::FILE*>(stream)) : 0;
@@ -241,6 +479,9 @@ NA_SYSV_ABI int shim_pthread_create(void** thread, const void* attr,
         return static_cast<int>(::GetLastError());
     }
     *thread = handle;
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-thread] pthread_create start=%p arg=%p handle=%p\n",
+                     reinterpret_cast<void*>(entry), argument, static_cast<void*>(handle));
     return 0;
 }
 
@@ -327,18 +568,21 @@ NA_SYSV_ABI int shim_pthread_cond_init(void* cond, const void*) {
 }
 NA_SYSV_ABI int shim_pthread_cond_destroy(void*) { return 0; }
 NA_SYSV_ABI int shim_pthread_cond_signal(void* cond) {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-sync] cond_signal %p\n", cond);
     auto* value = guest_sync_object<GuestCondition>(cond);
     if (!value) return 22;
     ::WakeConditionVariable(&value->condition);
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_cond_broadcast(void* cond) {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-sync] cond_broadcast %p\n", cond);
     auto* value = guest_sync_object<GuestCondition>(cond);
     if (!value) return 22;
     ::WakeAllConditionVariable(&value->condition);
     return 0;
 }
 NA_SYSV_ABI int shim_pthread_cond_wait(void* cond, void* mutex) {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-sync] cond_wait %p mutex=%p\n", cond, mutex);
     auto* c = guest_sync_object<GuestCondition>(cond);
     auto* m = guest_sync_object<GuestMutex>(mutex);
     if (!c || !m) return 22;
@@ -364,6 +608,58 @@ NA_SYSV_ABI int shim_pthread_mutexattr_settype(void*, int) { return 0; }
 NA_SYSV_ABI int shim_pthread_exit(void* result) { ::ExitThread(static_cast<DWORD>(reinterpret_cast<uintptr_t>(result))); return 0; }
 NA_SYSV_ABI int shim_pthread_attr_getstack(const void*, void** address, size_t* size) { if (address) *address = nullptr; if (size) *size = 0; return 0; }
 NA_SYSV_ABI int shim_pthread_kill(void*, int) { return 0; }
+NA_SYSV_ABI int shim_sem_init(void* sem, int, unsigned int value) {
+    if (!guest_semaphore(sem, value)) return 12;
+    return 0;
+}
+NA_SYSV_ABI int shim_sem_destroy(void* sem) {
+    std::lock_guard lock(g_guest_semaphores_mutex);
+    auto it = g_guest_semaphores.find(sem);
+    if (it == g_guest_semaphores.end()) return 22;
+    ::CloseHandle(it->second->handle);
+    g_guest_semaphores.erase(it);
+    return 0;
+}
+NA_SYSV_ABI int shim_sem_post(void* sem) {
+    auto* value = guest_semaphore(sem);
+    if (!value || !::ReleaseSemaphore(value->handle, 1, nullptr)) return 75;
+    ::InterlockedIncrement(&value->count);
+    return 0;
+}
+NA_SYSV_ABI int shim_sem_wait(void* sem) {
+    auto* value = guest_semaphore(sem);
+    if (!value || ::WaitForSingleObject(value->handle, INFINITE) != WAIT_OBJECT_0) return 22;
+    ::InterlockedDecrement(&value->count);
+    return 0;
+}
+NA_SYSV_ABI int shim_sem_trywait(void* sem) {
+    auto* value = guest_semaphore(sem);
+    if (!value) return 22;
+    const DWORD result = ::WaitForSingleObject(value->handle, 0);
+    if (result == WAIT_OBJECT_0) { ::InterlockedDecrement(&value->count); return 0; }
+    return result == WAIT_TIMEOUT ? 11 : 22;
+}
+NA_SYSV_ABI int shim_sem_timedwait(void* sem, const int32_t* deadline) {
+    auto* value = guest_semaphore(sem);
+    if (!value) return 22;
+    DWORD timeout = INFINITE;
+    if (deadline) {
+        FILETIME ft{}; ::GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER ticks{}; ticks.LowPart = ft.dwLowDateTime; ticks.HighPart = ft.dwHighDateTime;
+        const int64_t now = static_cast<int64_t>(ticks.QuadPart / 10000000ULL) - 11644473600LL;
+        const int64_t ms = (static_cast<int64_t>(deadline[0]) - now) * 1000 + deadline[1] / 1000000;
+        timeout = ms <= 0 ? 0 : static_cast<DWORD>(std::min<int64_t>(ms, MAXDWORD - 1));
+    }
+    const DWORD result = ::WaitForSingleObject(value->handle, timeout);
+    if (result == WAIT_OBJECT_0) { ::InterlockedDecrement(&value->count); return 0; }
+    return result == WAIT_TIMEOUT ? 110 : 22;
+}
+NA_SYSV_ABI int shim_sem_getvalue(void* sem, int* out) {
+    auto* value = guest_semaphore(sem);
+    if (!value || !out) return 22;
+    *out = ::InterlockedCompareExchange(&value->count, 0, 0);
+    return 0;
+}
 #else
 NA_SYSV_ABI int shim_pthread_mutex_init(void*, const void*) { return ENOSYS; }
 NA_SYSV_ABI int shim_pthread_mutex_lock(void*) { return ENOSYS; }
@@ -382,6 +678,13 @@ NA_SYSV_ABI int shim_pthread_mutexattr_settype(void*, int) { return 0; }
 NA_SYSV_ABI int shim_pthread_exit(void*) { return ENOSYS; }
 NA_SYSV_ABI int shim_pthread_attr_getstack(const void*, void**, size_t*) { return ENOSYS; }
 NA_SYSV_ABI int shim_pthread_kill(void*, int) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_init(void*, int, unsigned int) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_destroy(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_post(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_wait(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_trywait(void*) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_timedwait(void*, const int32_t*) { return ENOSYS; }
+NA_SYSV_ABI int shim_sem_getvalue(void*, int*) { return ENOSYS; }
 #endif
 
 NA_SYSV_ABI int shim_pthread_key_create(uint32_t* key, void (*)(void*)) {
@@ -502,6 +805,18 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("puts", &shim_puts, Io),
     SYM_ENTRY("atoi", &shim_atoi, Io),
     SYM_ENTRY("sysconf", &shim_sysconf, Io),
+    SYM_ENTRY("open", &shim_open, Io),
+    SYM_ENTRY("open64", &shim_open, Io),
+    SYM_ENTRY("__open_2", &shim_open, Io),
+    SYM_ENTRY("read", &shim_read, Io),
+    SYM_ENTRY("close", &shim_close, Io),
+    SYM_ENTRY("lseek", &shim_lseek, Io),
+    SYM_ENTRY("lseek64", &shim_lseek64, Io),
+    SYM_ENTRY("access", &shim_access, Io),
+    SYM_ENTRY("stat", &shim_stat, Io),
+    SYM_ENTRY("stat64", &shim_stat, Io),
+    SYM_ENTRY("fstat", &shim_fstat, Io),
+    SYM_ENTRY("fstat64", &shim_fstat, Io),
 #if defined(_WIN32)
     SYM_ENTRY("mmap", &shim_mmap, Memory),
     SYM_ENTRY("mmap64", &shim_mmap64, Memory),
@@ -558,6 +873,13 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("pthread_getspecific", &shim_pthread_getspecific, Threading),
     SYM_ENTRY("pthread_setspecific", &shim_pthread_setspecific, Threading),
     SYM_ENTRY("pthread_once", &shim_pthread_once, Threading),
+    SYM_ENTRY("sem_init", &shim_sem_init, Threading),
+    SYM_ENTRY("sem_destroy", &shim_sem_destroy, Threading),
+    SYM_ENTRY("sem_post", &shim_sem_post, Threading),
+    SYM_ENTRY("sem_wait", &shim_sem_wait, Threading),
+    SYM_ENTRY("sem_trywait", &shim_sem_trywait, Threading),
+    SYM_ENTRY("sem_timedwait", &shim_sem_timedwait, Threading),
+    SYM_ENTRY("sem_getvalue", &shim_sem_getvalue, Threading),
 
     SYM_ENTRY("sin", &shim_sin, Math),
     SYM_ENTRY("sinf", &shim_sinf, Math),
@@ -598,6 +920,10 @@ namespace na::bionic {
 ResolvedSymbol resolve_symbol(const char* name) noexcept {
     if (name != nullptr) {
         const std::string_view sv(name);
+        if (sv == "_ctype_")
+            return ResolvedSymbol{const_cast<unsigned char**>(android_ctype_pointer()), SymbolCategory::Io};
+        if (sv == "_tolower_tab_")
+            return ResolvedSymbol{const_cast<unsigned char**>(android_tolower_pointer()), SymbolCategory::Io};
         for (const auto& entry : kBuiltinSymbols) {
             if (sv == entry.name) {
                 return ResolvedSymbol{entry.addr, entry.cat};

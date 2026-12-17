@@ -1,6 +1,8 @@
 #include "na_assets.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -91,7 +93,12 @@ void impl_close_asset(void* handle) noexcept {
 // --- Trampolins SysV AMD64 ---
 
 NA_SYSV_ABI void* shim_asset_manager_open(void*, const char* filename, int) {
-    return impl_open_asset(filename);
+    void* asset = impl_open_asset(filename);
+    if (std::getenv("NA_TRACE_NATIVE")) {
+        std::fprintf(stderr, "[na-assets] AAssetManager_open %s -> %s\n",
+                     filename ? filename : "<null>", asset ? "found" : "missing");
+    }
+    return asset;
 }
 NA_SYSV_ABI int32_t shim_asset_read(void* a, void* buf, size_t count) {
     return impl_read_asset(a, buf, count);
@@ -102,7 +109,11 @@ NA_SYSV_ABI int64_t shim_asset_seek(void* a, int64_t off, int whence) {
 NA_SYSV_ABI int64_t shim_asset_get_length(void* a) { return impl_get_length(a); }
 NA_SYSV_ABI const void* shim_asset_get_buffer(void* a) { return impl_get_buffer(a); }
 NA_SYSV_ABI void shim_asset_close(void* a) { impl_close_asset(a); }
-NA_SYSV_ABI void* shim_asset_open_dir(void*, const char*) { return nullptr; }
+NA_SYSV_ABI void* shim_asset_open_dir(void*, const char* path) {
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-assets] AAssetManager_openDir %s -> missing\n", path ? path : "<null>");
+    return nullptr;
+}
 NA_SYSV_ABI const char* shim_asset_dir_next(void*) { return nullptr; }
 NA_SYSV_ABI void shim_asset_dir_close(void*) {}
 
@@ -155,6 +166,27 @@ uint32_t asset_count() noexcept {
         return static_cast<uint32_t>(reg.files.size());
     } catch (...) {
         return 0;
+    }
+}
+
+bool copy_asset(const char* path, std::vector<uint8_t>& bytes) noexcept {
+    if (!path) return false;
+    try {
+        std::string normalized(path);
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        if (const auto archive = normalized.find("!/"); archive != std::string::npos)
+            normalized.erase(0, archive + 2);
+        while (!normalized.empty() && normalized.front() == '/') normalized.erase(0, 1);
+        if (normalized.starts_with("assets/")) normalized.erase(0, 7);
+
+        auto& reg = registry();
+        std::lock_guard lock(reg.mu);
+        auto it = reg.files.find(normalized);
+        if (it == reg.files.end()) return false;
+        bytes = it->second;
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 

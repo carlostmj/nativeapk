@@ -403,8 +403,10 @@ pub fn show_app_window(
             return Err("falha ao registrar classe de janela Win32".into());
         }
         let title = to_wide(&format!(
-            "{} ({})",
-            manifest.app_name, manifest.version_name
+            "{} ({}) Build ({})",
+            manifest.app_name,
+            manifest.version_name,
+            env!("NA_BUILD_VERSION")
         ));
         let data_ptr = Box::into_raw(Box::new(WindowData {
             manifest: manifest.clone(),
@@ -465,6 +467,7 @@ pub fn show_app_window(
             GetClientRect(hwnd, &mut client);
             let mut app_drives_gl = false;
             let mut unity_worker: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
+            let mut unity_main_worker: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
             if let Some(ref mut sess) = session {
                 if sess.has_android_surface_callbacks() {
                     let surface_result = sess.step_android_surface_created(
@@ -477,12 +480,40 @@ pub fn show_app_window(
                         }
                     }
                 }
-                gl_begin_frame(client.right - client.left, client.bottom - client.top);
-                if let Err(error) = sess.step_unity_native_resume() {
+                if let Err(error) = sess.step_activity_window_focus_changed(true) {
                     if std::env::var_os("NA_TRACE_NATIVE").is_some() {
-                        eprintln!("[na-lifecycle] Unity nativeResume: {error}");
+                        eprintln!("[na-lifecycle] Activity onWindowFocusChanged(true): {error}");
                     }
                 }
+                if sess.has_unity_native_renderer() {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let worker_stop = Arc::clone(&stop);
+                    let mut main_session = sess.clone();
+                    match thread::Builder::new()
+                        .name("UnityMain".into())
+                        .spawn(move || {
+                            if let Err(error) = main_session.step_unity_native_resume() {
+                                if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                                    eprintln!("[na-lifecycle] UnityMain nativeResume: {error}");
+                                }
+                                return;
+                            }
+                            while !worker_stop.load(Ordering::Acquire) {
+                                if let Err(error) = main_session.step_android_message_queue() {
+                                    if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                                        eprintln!("[na-lifecycle] UnityMain message loop: {error}");
+                                    }
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(4));
+                            }
+                        })
+                    {
+                        Ok(worker) => unity_main_worker = Some((stop, worker)),
+                        Err(error) => eprintln!("[na-lifecycle] falha ao iniciar UnityMain: {error}"),
+                    }
+                }
+                gl_begin_frame(client.right - client.left, client.bottom - client.top);
                 gl_end_frame();
 
                 if sess.has_unity_native_renderer() {
@@ -571,6 +602,12 @@ pub fn show_app_window(
                 }
             } else {
                 gl_detach_window();
+            }
+            if let Some((stop, worker)) = unity_main_worker {
+                stop.store(true, Ordering::Release);
+                if worker.is_finished() {
+                    let _ = worker.join();
+                }
             }
         } else {
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

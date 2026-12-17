@@ -287,14 +287,21 @@ impl ContextState {
                     let handler = args.iter().find(|value| matches!(value,
                         DalvikValue::Object { class_name, .. } if class_name == "Landroid/os/Handler;"
                     )).cloned();
-                    let runnable = args.iter().find(|value| matches!(value,
+                    let has_handler = args.iter().any(|value| matches!(value,
                         DalvikValue::Object { class_name, .. }
-                            if class_name.contains("Runnable") || class_name.contains("UnityPlayer$18")
-                    )).cloned();
+                            if class_name == "Landroid/os/Handler;"
+                    ));
                     let what = args.iter().find_map(|value| match value {
                         DalvikValue::Int(value) => Some(*value),
                         _ => None,
                     }).unwrap_or(0);
+                    let has_what = args.iter().any(|value| matches!(value, DalvikValue::Int(_)));
+                    let runnable = args.iter().find(|value| matches!(value,
+                        DalvikValue::Object { class_name, .. }
+                            if class_name.contains("Runnable")
+                                || class_name == "Lcom/unity3d/player/UnityPlayer$18;"
+                                || (has_handler && !has_what && class_name.starts_with("Lcom/unity3d/player/UnityPlayer$"))
+                    )).cloned();
                     let object = args.iter().rev().find(|value| matches!(value,
                         DalvikValue::Object { class_name, .. }
                             if class_name != "Landroid/os/Handler;"

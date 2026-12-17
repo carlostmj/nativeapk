@@ -1,6 +1,8 @@
 #include "na_gles.hpp"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -390,25 +392,65 @@ NA_SYSV_ABI void shim_gl_active_texture(uint32_t texture) {
 }
 
 // --- EGL Shims ---
+constexpr uint32_t kEglSuccess = 0x3000;
+constexpr uint32_t kEglBadDisplay = 0x3008;
+constexpr uint32_t kEglBadSurface = 0x300D;
+constexpr uint32_t kEglBadContext = 0x3006;
+thread_local uint32_t g_egl_error = kEglSuccess;
+thread_local void* g_egl_context = nullptr;
+thread_local void* g_egl_draw_surface = nullptr;
+void trace_egl(const char* name) noexcept {
+    if (std::getenv("NA_TRACE_NATIVE")) std::fprintf(stderr, "[na-egl] %s\n", name);
+}
+
 NA_SYSV_ABI void* shim_egl_get_display(void*) { return reinterpret_cast<void*>(1); }
 NA_SYSV_ABI uint32_t shim_egl_initialize(void*, int32_t* maj, int32_t* min) {
+    trace_egl("eglInitialize");
     if (maj) *maj = 1;
     if (min) *min = 5;
     return 1;
 }
 NA_SYSV_ABI uint32_t shim_egl_choose_config(void*, const int32_t*, void** configs, int32_t sz, int32_t* n) {
+    trace_egl("eglChooseConfig");
     if (configs && sz > 0) configs[0] = reinterpret_cast<void*>(2);
     if (n) *n = 1;
     return 1;
 }
 NA_SYSV_ABI void* shim_egl_create_window_surface(void*, void*, void*, const int32_t*) {
+    trace_egl("eglCreateWindowSurface");
+#if defined(_WIN32)
+    if (!g_surface.hdc || !g_surface.hrc) { g_egl_error = kEglBadSurface; return nullptr; }
+#endif
     return reinterpret_cast<void*>(3);
 }
 NA_SYSV_ABI void* shim_egl_create_context(void*, void*, void*, const int32_t*) {
+    trace_egl("eglCreateContext");
+#if defined(_WIN32)
+    if (!g_surface.hrc) { g_egl_error = kEglBadContext; return nullptr; }
+#endif
     return reinterpret_cast<void*>(4);
 }
-NA_SYSV_ABI uint32_t shim_egl_make_current(void*, void*, void*, void*) { return 1; }
+NA_SYSV_ABI uint32_t shim_egl_make_current(void*, void* draw, void* read, void* context) {
+    trace_egl("eglMakeCurrent");
+#if defined(_WIN32)
+    if (!context) {
+        g_egl_context = g_egl_draw_surface = nullptr;
+        return wglMakeCurrent(nullptr, nullptr) ? 1u : 0u;
+    }
+    if (!g_surface.hdc || !g_surface.hrc || context != reinterpret_cast<void*>(4) ||
+        (draw && draw != reinterpret_cast<void*>(3)) || (read && read != reinterpret_cast<void*>(3))) {
+        g_egl_error = kEglBadContext;
+        return 0;
+    }
+    if (!wglMakeCurrent(g_surface.hdc, g_surface.hrc)) { g_egl_error = kEglBadContext; return 0; }
+#endif
+    g_egl_context = context;
+    g_egl_draw_surface = draw;
+    return 1;
+}
 NA_SYSV_ABI uint32_t shim_egl_swap_buffers(void*, void*) {
+    static int traced = 0;
+    if (traced++ == 0) trace_egl("eglSwapBuffers (first frame)");
 #if defined(_WIN32)
     if (g_surface.hdc) {
         SwapBuffers(g_surface.hdc);
@@ -427,6 +469,63 @@ NA_SYSV_ABI void* shim_egl_get_proc_address(const char* name) {
     return nullptr;
 #endif
 }
+NA_SYSV_ABI uint32_t shim_egl_get_error() {
+    const auto e = g_egl_error; g_egl_error = kEglSuccess; return e;
+}
+NA_SYSV_ABI uint32_t shim_egl_query_surface(void*, void* surface, int32_t attr, int32_t* value) {
+    if (!value || surface != reinterpret_cast<void*>(3)) { g_egl_error = kEglBadSurface; return 0; }
+    if (attr == 0x3057) *value = 820;       // EGL_WIDTH
+    else if (attr == 0x3056) *value = 540;  // EGL_HEIGHT
+    else if (attr == 0x3090) *value = 0;    // EGL_CONFIG_ID
+    else *value = 0;
+    return 1;
+}
+NA_SYSV_ABI uint32_t shim_egl_get_config_attrib(void*, void*, int32_t attr, int32_t* value) {
+    if (!value) return 0;
+    switch (attr) {
+        case 0x3024: *value = 8; break; // EGL_RED_SIZE
+        case 0x3023: *value = 8; break; // EGL_GREEN_SIZE
+        case 0x3022: *value = 8; break; // EGL_BLUE_SIZE
+        case 0x3021: *value = 8; break; // EGL_ALPHA_SIZE
+        case 0x3025: *value = 24; break; // EGL_DEPTH_SIZE
+        case 0x3026: *value = 8; break; // EGL_STENCIL_SIZE
+        case 0x3033: *value = 4; break; // EGL_SURFACE_TYPE: WINDOW_BIT | PBUFFER_BIT
+        case 0x3040: *value = 4; break; // EGL_RENDERABLE_TYPE: ES2_BIT
+        case 0x3028: *value = 0x3038; break; // EGL_CONFIG_CAVEAT: NONE
+        default: *value = 0; break;
+    }
+    return 1;
+}
+NA_SYSV_ABI void* shim_egl_create_pbuffer_surface(void*, void*, const int32_t*) {
+    return reinterpret_cast<void*>(3);
+}
+NA_SYSV_ABI uint32_t shim_egl_destroy_context(void*, void* ctx) {
+    if (ctx == g_egl_context) {
+#if defined(_WIN32)
+        (void)wglMakeCurrent(nullptr, nullptr);
+#endif
+        g_egl_context = nullptr;
+        g_egl_draw_surface = nullptr;
+    }
+    return 1;
+}
+NA_SYSV_ABI uint32_t shim_egl_destroy_surface(void*, void* surface) {
+    if (surface == g_egl_draw_surface) g_egl_draw_surface = nullptr;
+    return 1;
+}
+NA_SYSV_ABI uint32_t shim_egl_terminate(void*) { return 1; }
+NA_SYSV_ABI uint32_t shim_egl_swap_interval(void*, int32_t) { return 1; }
+NA_SYSV_ABI const char* shim_egl_query_string(void*, int32_t name) {
+    switch (name) {
+        case 0x3053: return "1.5 NativeAPK EGL"; // EGL_VERSION
+        case 0x3054: return "NativeAPK"; // EGL_VENDOR
+        case 0x3055: return "EGL_KHR_surfaceless_context EGL_EXT_buffer_age";
+        case 0x308D: return "OpenGL_ES"; // EGL_CLIENT_APIS
+        default: return "";
+    }
+}
+NA_SYSV_ABI void* shim_egl_get_current_context() { return g_egl_context; }
+NA_SYSV_ABI void* shim_egl_get_current_surface(int32_t) { return g_egl_draw_surface; }
 
 struct GlesEntry {
     const char* name;
@@ -475,6 +574,17 @@ const GlesEntry kGlesTable[] = {
     {"eglMakeCurrent", reinterpret_cast<void*>(&shim_egl_make_current)},
     {"eglSwapBuffers", reinterpret_cast<void*>(&shim_egl_swap_buffers)},
     {"eglGetProcAddress", reinterpret_cast<void*>(&shim_egl_get_proc_address)},
+    {"eglGetError", reinterpret_cast<void*>(&shim_egl_get_error)},
+    {"eglQuerySurface", reinterpret_cast<void*>(&shim_egl_query_surface)},
+    {"eglGetConfigAttrib", reinterpret_cast<void*>(&shim_egl_get_config_attrib)},
+    {"eglCreatePbufferSurface", reinterpret_cast<void*>(&shim_egl_create_pbuffer_surface)},
+    {"eglDestroyContext", reinterpret_cast<void*>(&shim_egl_destroy_context)},
+    {"eglDestroySurface", reinterpret_cast<void*>(&shim_egl_destroy_surface)},
+    {"eglTerminate", reinterpret_cast<void*>(&shim_egl_terminate)},
+    {"eglSwapInterval", reinterpret_cast<void*>(&shim_egl_swap_interval)},
+    {"eglQueryString", reinterpret_cast<void*>(&shim_egl_query_string)},
+    {"eglGetCurrentContext", reinterpret_cast<void*>(&shim_egl_get_current_context)},
+    {"eglGetCurrentSurface", reinterpret_cast<void*>(&shim_egl_get_current_surface)},
 };
 
 } // namespace

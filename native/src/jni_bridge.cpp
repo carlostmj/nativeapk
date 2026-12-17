@@ -1,11 +1,14 @@
 #include "na_jni.hpp"
+#include "na_assets.hpp"
 
 #include <cstdlib>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -57,6 +60,7 @@ JniRuntimeState& state() {
 }
 
 constexpr uintptr_t kJniOpaqueObject = 0x2000;
+thread_local std::string g_jni_last_asset_text;
 
 void* g_vm_vtable[8]{};
 void* g_env_vtable[232]{};
@@ -413,6 +417,8 @@ NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char*, const char*) noexc
     return impl_get_field_id();
 }
 NA_SYSV_ABI void* jni_new_string_utf(void*, const char* utf) noexcept {
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] NewStringUTF %s\n", utf ? utf : "<null>");
     return impl_new_string_utf(utf);
 }
 NA_SYSV_ABI int32_t jni_get_string_utf_length(void*, void* jstr) noexcept {
@@ -420,7 +426,10 @@ NA_SYSV_ABI int32_t jni_get_string_utf_length(void*, void* jstr) noexcept {
 }
 NA_SYSV_ABI const char* jni_get_string_utf_chars(void*, void* jstr, uint8_t* is_copy) noexcept {
     if (is_copy) *is_copy = 0;
-    return impl_get_string_utf_chars(jstr);
+    const char* value = impl_get_string_utf_chars(jstr);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] GetStringUTFChars %p -> %s\n", jstr, value);
+    return value;
 }
 NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcept {}
 
@@ -429,10 +438,73 @@ NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcep
 // actual app state remains in the Dalvik bridge.
 NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
+    if (std::getenv("NA_TRACE_JNI_METHODS")) {
+        const auto signature = impl_method_signature(method);
+        if (name == "open" || name == "getString") {
+            va_list args;
+            va_start(args, method);
+            auto* arg = va_arg(args, void*);
+            va_end(args);
+            std::fprintf(stderr, "[na-jni-method] object %s %s arg=%p:%s callsite=%p\n",
+                name.c_str(), signature.c_str(), arg, impl_get_string_utf_chars(arg), __builtin_return_address(0));
+        } else {
+            std::fprintf(stderr, "[na-jni-method] object %s %s callsite=%p\n",
+                name.c_str(), signature.c_str(), __builtin_return_address(0));
+        }
+    }
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
+}
+NA_SYSV_ABI void* jni_object_method_v(void*, void*, void* method, va_list args) noexcept {
+    const auto name = impl_method_name(method);
+    if (name == "open") {
+        va_list open_args;
+        va_copy(open_args, args);
+        auto* path_handle = va_arg(open_args, void*);
+        va_end(open_args);
+        const char* path = impl_get_string_utf_chars(path_handle);
+        std::vector<uint8_t> contents;
+        if (path && na::assets::copy_asset(path, contents)) {
+            g_jni_last_asset_text.assign(contents.begin(), contents.end());
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-jni] AssetManager.open %s -> %zu bytes\n", path, contents.size());
+        } else {
+            g_jni_last_asset_text.clear();
+            if (std::getenv("NA_TRACE_NATIVE"))
+                std::fprintf(stderr, "[na-jni] AssetManager.open %s -> missing\n", path ? path : "<null>");
+        }
+    }
+    if (name == "next") {
+        void* result = impl_new_string_utf(g_jni_last_asset_text.c_str());
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-jni] Scanner.next -> jstring=%p bytes=%zu\n", result, g_jni_last_asset_text.size());
+        return result;
+    }
+    if (std::getenv("NA_TRACE_JNI_METHODS")) {
+        const auto signature = impl_method_signature(method);
+        if (name == "open" || name == "getString") {
+            auto* arg = va_arg(args, void*);
+            std::fprintf(stderr, "[na-jni-method] object V %s %s arg=%p:%s callsite=%p\n",
+                name.c_str(), signature.c_str(), arg, impl_get_string_utf_chars(arg), __builtin_return_address(0));
+        } else {
+            std::fprintf(stderr, "[na-jni-method] object V %s %s callsite=%p\n",
+                name.c_str(), signature.c_str(), __builtin_return_address(0));
+        }
+    }
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
+}
+NA_SYSV_ABI void* jni_object_method_a(void*, void*, void* method, const void* values) noexcept {
+    const auto name = impl_method_name(method);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] object A %s %s values=%p callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), values, __builtin_return_address(0));
     return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
 }
 NA_SYSV_ABI void* jni_static_object_method(void*, void*, void* method, ...) noexcept {
-    return reinterpret_cast<void*>(impl_new_opaque_handle(impl_method_name(method) == "iterator"));
+    const auto name = impl_method_name(method);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-method] static object %s %s callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), __builtin_return_address(0));
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
 }
 NA_SYSV_ABI void* jni_get_object_class(void*, void*) noexcept {
     return reinterpret_cast<void*>(kJniOpaqueObject + 1);
@@ -548,8 +620,8 @@ void init_tables() {
     g_env_vtable[30] = reinterpret_cast<void*>(&jni_new_object);
     g_env_vtable[32] = reinterpret_cast<void*>(&jni_is_instance_of);
     g_env_vtable[34] = reinterpret_cast<void*>(&jni_object_method);
-    g_env_vtable[35] = reinterpret_cast<void*>(&jni_object_method);
-    g_env_vtable[36] = reinterpret_cast<void*>(&jni_object_method);
+    g_env_vtable[35] = reinterpret_cast<void*>(&jni_object_method_v);
+    g_env_vtable[36] = reinterpret_cast<void*>(&jni_object_method_a);
     g_env_vtable[37] = reinterpret_cast<void*>(&jni_boolean_method);
     g_env_vtable[38] = reinterpret_cast<void*>(&jni_boolean_method);
     g_env_vtable[39] = reinterpret_cast<void*>(&jni_boolean_method);

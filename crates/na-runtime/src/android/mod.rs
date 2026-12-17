@@ -90,6 +90,13 @@ impl DalvikHostBridge for AndroidFrameworkBridge {
         args: &[DalvikValue],
         arrays: &mut BTreeMap<u32, Vec<DalvikValue>>,
     ) -> HostCallOutcome {
+        if class_desc == "Lcom/unity3d/player/NativeLoader;" && method_name == "load" {
+            let loaded = self.framework.load_unity_native_libraries();
+            if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                eprintln!("[na-native] APK NativeLoader.load -> {loaded}");
+            }
+            return HostCallOutcome::Handled(DalvikValue::Int(i32::from(loaded)));
+        }
         if class_desc == "Ljavax/microedition/khronos/egl/EGL10;"
             && method_name == "eglChooseConfig"
         {
@@ -316,6 +323,29 @@ impl DalvikSession {
             }
             self.step_android_message_queue()?;
         }
+        Ok(self.trace.instructions_executed.saturating_sub(before))
+    }
+
+    /// Deliver the host window focus callback to the Android Activity.
+    pub fn step_activity_window_focus_changed(&mut self, focused: bool) -> Result<usize, String> {
+        let before = self.trace.instructions_executed;
+        if let Some((didx, method)) = find_method_across_dexes(
+            &self.dexes,
+            &self.main_activity,
+            "onWindowFocusChanged",
+        ) {
+            self.vm
+                .execute_method_multi(
+                    &self.dexes,
+                    didx,
+                    &method,
+                    &[self.activity.clone(), DalvikValue::Int(i32::from(focused))],
+                    &mut self.bridge,
+                    &mut self.trace,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.step_android_message_queue()?;
         Ok(self.trace.instructions_executed.saturating_sub(before))
     }
 
