@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::process;
 
 use na_apk::{
@@ -31,11 +32,12 @@ pub struct StubPresentation {
 }
 
 fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, String> {
-    let (manifest, apk_bytes) = match source {
+    let (manifest, apk_bytes, asset_root) = match source {
         StubSource::DirectApk(path) => {
             let meta = inspect_apk_file(path).map_err(|e| e.to_string())?;
             let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            (StubManifest::from_apk(&meta), bytes)
+            let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            (StubManifest::from_apk(&meta), bytes, root)
         }
         StubSource::EmbeddedTrailer => {
             let exe = env::current_exe().map_err(|e| e.to_string())?;
@@ -43,11 +45,13 @@ fn load_presentation(source: &StubSource) -> Result<Option<StubPresentation>, St
                 return Ok(None);
             };
             let bytes = read_embedded_bytes(&exe, payload.apk_offset, payload.apk_len)?;
-            (payload.manifest, bytes)
+            let root = exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            (payload.manifest, bytes, root)
         }
     };
 
-    let (vm_summary, gl_surface_requested, session) = execute_vm_pipeline(&manifest, &apk_bytes);
+    let (vm_summary, gl_surface_requested, session) =
+        execute_vm_pipeline(&manifest, &apk_bytes, &asset_root);
     let icon_bytes = read_apk_icon_from_bytes(&apk_bytes).ok().flatten();
     Ok(Some(StubPresentation {
         manifest,
@@ -74,6 +78,7 @@ fn read_embedded_bytes(
 fn execute_vm_pipeline(
     manifest: &StubManifest,
     apk_bytes: &[u8],
+    asset_root: &Path,
 ) -> (String, bool, Option<DalvikSession>) {
     clear_native_assets();
     let apk_meta = inspect_apk_bytes(apk_bytes).ok();
@@ -93,6 +98,28 @@ fn execute_vm_pipeline(
         for (rel, data) in assets {
             register_native_asset(&rel, &data);
             java_assets.insert(rel, data);
+        }
+    }
+    let obb_dir = asset_root
+        .join("Android")
+        .join("obb")
+        .join(&manifest.package_name);
+    if let Ok(entries) = fs::read_dir(&obb_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("obb") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let guest_path = format!(
+                "/storage/emulated/0/Android/obb/{}/{}",
+                manifest.package_name, name
+            );
+            if std::env::var_os("NA_TRACE_NATIVE").is_some() {
+                eprintln!("[na-obb] mounted {} ({} bytes)", path.display(), bytes.len());
+            }
+            register_native_asset(&guest_path, &bytes);
         }
     }
 

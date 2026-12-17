@@ -20,6 +20,9 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -45,6 +48,9 @@ struct GuestFile { std::vector<uint8_t> bytes; size_t cursor = 0; std::string pa
 std::mutex g_guest_files_mutex;
 std::unordered_map<int, GuestFile> g_guest_files;
 std::atomic<int> g_next_guest_fd{0x6000};
+struct AlignedAllocation { size_t alignment; size_t size; };
+std::mutex g_aligned_allocations_mutex;
+std::unordered_map<void*, AlignedAllocation> g_aligned_allocations;
 struct GuestSemaphore { HANDLE handle = nullptr; volatile LONG count = 0; };
 std::mutex g_guest_semaphores_mutex;
 std::unordered_map<void*, std::unique_ptr<GuestSemaphore>> g_guest_semaphores;
@@ -386,11 +392,67 @@ NA_SYSV_ABI int shim_fstat(int fd, void* out) {
 
 NA_SYSV_ABI void* shim_malloc(size_t sz) { return std::malloc(sz); }
 NA_SYSV_ABI void* shim_calloc(size_t n, size_t sz) { return std::calloc(n, sz); }
-NA_SYSV_ABI void* shim_realloc(void* p, size_t sz) { return std::realloc(p, sz); }
-NA_SYSV_ABI void shim_free(void* p) { std::free(p); }
+NA_SYSV_ABI void* shim_realloc(void* p, size_t sz) {
+    if (!p) return std::realloc(nullptr, sz);
+    std::lock_guard lock(g_aligned_allocations_mutex);
+    const auto it = g_aligned_allocations.find(p);
+    if (it == g_aligned_allocations.end()) return std::realloc(p, sz);
+#if defined(_WIN32)
+    void* resized = ::_aligned_realloc(p, sz ? sz : 1, it->second.alignment);
+#else
+    void* resized = nullptr;
+    if (posix_memalign(&resized, it->second.alignment, sz ? sz : 1) != 0) return nullptr;
+    std::memcpy(resized, p, std::min(sz, it->second.size));
+    std::free(p);
+#endif
+    if (!resized) return nullptr;
+    const auto allocation = AlignedAllocation{it->second.alignment, sz};
+    g_aligned_allocations.erase(it);
+    g_aligned_allocations.emplace(resized, allocation);
+    return resized;
+}
+NA_SYSV_ABI void shim_free(void* p) {
+    if (!p) return;
+    {
+        std::lock_guard lock(g_aligned_allocations_mutex);
+        const auto it = g_aligned_allocations.find(p);
+        if (it != g_aligned_allocations.end()) {
+            g_aligned_allocations.erase(it);
+#if defined(_WIN32)
+            ::_aligned_free(p);
+#else
+            std::free(p);
+#endif
+            return;
+        }
+    }
+    std::free(p);
+}
+NA_SYSV_ABI void* shim_memalign(size_t alignment, size_t size) {
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) return nullptr;
+#if defined(_WIN32)
+    void* result = ::_aligned_malloc(size ? size : 1, alignment);
+#else
+    void* result = nullptr;
+    if (posix_memalign(&result, alignment, size ? size : 1) != 0) return nullptr;
+#endif
+    if (!result) return nullptr;
+    try {
+        std::lock_guard lock(g_aligned_allocations_mutex);
+        g_aligned_allocations.emplace(result, AlignedAllocation{alignment, size});
+    } catch (...) {
+#if defined(_WIN32)
+        ::_aligned_free(result);
+#else
+        std::free(result);
+#endif
+        return nullptr;
+    }
+    return result;
+}
 NA_SYSV_ABI void* shim_operator_new(size_t size) { return std::malloc(size ? size : 1); }
 NA_SYSV_ABI void* shim_operator_new_array(size_t size) { return std::malloc(size ? size : 1); }
-NA_SYSV_ABI void shim_operator_delete(void* ptr) { std::free(ptr); }
+NA_SYSV_ABI void shim_operator_delete(void* ptr) { shim_free(ptr); }
 NA_SYSV_ABI void shim_abort() { std::abort(); }
 NA_SYSV_ABI int* shim_errno() { return &g_dummy_errno; }
 NA_SYSV_ABI void shim_stack_chk_fail() { std::abort(); }
@@ -447,6 +509,37 @@ NA_SYSV_ABI const void* shim_memchr(const void* s, int c, size_t n) {
     return std::memchr(s, c, n);
 }
 NA_SYSV_ABI size_t shim_strlen(const char* s) { return std::strlen(s); }
+unsigned char ascii_lower(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+NA_SYSV_ABI int shim_strcasecmp(const char* a, const char* b) {
+    if (!a || !b) return (a != nullptr) - (b != nullptr);
+    while (*a && *b) {
+        const int diff = static_cast<int>(ascii_lower(static_cast<unsigned char>(*a)))
+            - static_cast<int>(ascii_lower(static_cast<unsigned char>(*b)));
+        if (diff) return diff;
+        ++a; ++b;
+    }
+    return static_cast<int>(ascii_lower(static_cast<unsigned char>(*a)))
+        - static_cast<int>(ascii_lower(static_cast<unsigned char>(*b)));
+}
+NA_SYSV_ABI int shim_strncasecmp(const char* a, const char* b, size_t n) {
+    if (n == 0) return 0;
+    if (!a || !b) return (a != nullptr) - (b != nullptr);
+    for (size_t i = 0; i < n; ++i) {
+        const auto ca = ascii_lower(static_cast<unsigned char>(a[i]));
+        const auto cb = ascii_lower(static_cast<unsigned char>(b[i]));
+        if (ca != cb || ca == 0) return static_cast<int>(ca) - static_cast<int>(cb);
+    }
+    return 0;
+}
+NA_SYSV_ABI char* shim_strdup(const char* value) {
+    if (!value) return nullptr;
+    const size_t length = std::strlen(value) + 1;
+    auto* copy = static_cast<char*>(std::malloc(length));
+    if (copy) std::memcpy(copy, value, length);
+    return copy;
+}
 NA_SYSV_ABI char* shim_strtok_r(char* text, const char* delimiters, char** save) {
     if (!delimiters || !save) return nullptr;
     char* cursor = text ? text : *save;
@@ -483,6 +576,9 @@ NA_SYSV_ABI const char* shim_strstr(const char* a, const char* b) {
 }
 NA_SYSV_ABI long shim_strtol(const char* nptr, char** endptr, int base) {
     return std::strtol(nptr, endptr, base);
+}
+NA_SYSV_ABI unsigned long long shim_strtoull(const char* nptr, char** endptr, int base) {
+    return std::strtoull(nptr, endptr, base);
 }
 
 NA_SYSV_ABI int shim_puts(const char* s) { return std::puts(s ? s : ""); }
@@ -948,6 +1044,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("calloc", &shim_calloc, Memory),
     SYM_ENTRY("realloc", &shim_realloc, Memory),
     SYM_ENTRY("free", &shim_free, Memory),
+    SYM_ENTRY("memalign", &shim_memalign, Memory),
     SYM_ENTRY("_Znwj", &shim_operator_new, CxxAbi),
     SYM_ENTRY("_Znaj", &shim_operator_new_array, CxxAbi),
     SYM_ENTRY("_ZdlPv", &shim_operator_delete, CxxAbi),
@@ -967,6 +1064,9 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("memcmp", &shim_memcmp, String),
     SYM_ENTRY("memchr", &shim_memchr, String),
     SYM_ENTRY("strlen", &shim_strlen, String),
+    SYM_ENTRY("strdup", &shim_strdup, String),
+    SYM_ENTRY("strcasecmp", &shim_strcasecmp, String),
+    SYM_ENTRY("strncasecmp", &shim_strncasecmp, String),
     SYM_ENTRY("strcmp", &shim_strcmp, String),
     SYM_ENTRY("strncmp", &shim_strncmp, String),
     SYM_ENTRY("strcpy", &shim_strcpy, String),
@@ -978,6 +1078,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("strtok_r", &shim_strtok_r, String),
     SYM_ENTRY("strsep", &shim_strsep, String),
     SYM_ENTRY("strtol", &shim_strtol, String),
+    SYM_ENTRY("strtoull", &shim_strtoull, String),
 
     SYM_ENTRY("puts", &shim_puts, Io),
     SYM_ENTRY("atoi", &shim_atoi, Io),
