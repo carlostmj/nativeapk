@@ -10,6 +10,8 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" void* na_native_dlopen(const char* library_name);
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -40,6 +42,11 @@ struct PrimitiveArrayRecord {
     size_t element_size;
 };
 
+struct ProxyRecord {
+    uintptr_t callback;
+    std::vector<void*> interfaces;
+};
+
 struct JniRuntimeState {
     std::mutex mu;
     uintptr_t next_handle = 0x1000;
@@ -51,6 +58,8 @@ struct JniRuntimeState {
     std::unordered_map<uintptr_t, size_t> iterator_positions;
     std::unordered_map<uintptr_t, DirectBufferRecord> buffers;
     std::unordered_map<uintptr_t, PrimitiveArrayRecord> arrays;
+    std::unordered_map<uintptr_t, std::vector<void*>> object_arrays;
+    std::unordered_map<uintptr_t, ProxyRecord> proxies;
     na::jni::JniCounters counters{};
 };
 
@@ -61,6 +70,21 @@ JniRuntimeState& state() {
 
 constexpr uintptr_t kJniOpaqueObject = 0x2000;
 thread_local std::string g_jni_last_asset_text;
+void* impl_new_string_utf(const char* utf) noexcept;
+
+void* impl_find_library(const char* requested) noexcept {
+    if (!requested || !*requested) return nullptr;
+    // Some Unity builds request Mono by its upstream SONAME even though the
+    // APK packages the runtime as libmono.so. Only provide the alias when the
+    // APK's actual module has already been registered with the native loader.
+    if (std::strcmp(requested, "monobdwgc-2.0") == 0
+        && na_native_dlopen("libmono.so") != nullptr) {
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-jni] findLibrary %s -> libmono.so (APK module present)\n", requested);
+        return impl_new_string_utf("libmono.so");
+    }
+    return nullptr;
+}
 
 void* g_vm_vtable[8]{};
 void* g_env_vtable[232]{};
@@ -170,6 +194,115 @@ uintptr_t impl_new_opaque_handle(bool iterator = false) noexcept {
     } catch (...) { return kJniOpaqueObject; }
 }
 
+void* impl_new_object_array(int32_t length) noexcept {
+    if (length < 0 || length > 1'000'000) return nullptr;
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const uintptr_t handle = st.next_handle++;
+        st.object_arrays.emplace(handle, std::vector<void*>(static_cast<size_t>(length), nullptr));
+        return reinterpret_cast<void*>(handle);
+    } catch (...) { return nullptr; }
+}
+
+void* impl_get_object_array_element(void* array, int32_t index) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.object_arrays.find(reinterpret_cast<uintptr_t>(array));
+        if (it == st.object_arrays.end() || index < 0 || static_cast<size_t>(index) >= it->second.size()) return nullptr;
+        return it->second[static_cast<size_t>(index)];
+    } catch (...) { return nullptr; }
+}
+
+void impl_set_object_array_element(void* array, int32_t index, void* value) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.object_arrays.find(reinterpret_cast<uintptr_t>(array));
+        if (it != st.object_arrays.end() && index >= 0 && static_cast<size_t>(index) < it->second.size())
+            it->second[static_cast<size_t>(index)] = value;
+    } catch (...) {}
+}
+
+int32_t impl_object_array_length(void* array) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        auto it = st.object_arrays.find(reinterpret_cast<uintptr_t>(array));
+        return it == st.object_arrays.end() ? -1 : static_cast<int32_t>(it->second.size());
+    } catch (...) { return -1; }
+}
+
+void* impl_new_interface_proxy(uint64_t callback, void* interfaces) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const uintptr_t handle = st.next_handle++;
+        ProxyRecord proxy{static_cast<uintptr_t>(callback), {}};
+        auto it = st.object_arrays.find(reinterpret_cast<uintptr_t>(interfaces));
+        if (it != st.object_arrays.end()) proxy.interfaces = it->second;
+        st.proxies.emplace(handle, std::move(proxy));
+        if (std::getenv("NA_TRACE_JNI_METHODS"))
+            std::fprintf(stderr, "[na-jni-proxy] created handle=%p callback=%p interface_count=%zu\n",
+                reinterpret_cast<void*>(handle), reinterpret_cast<void*>(static_cast<uintptr_t>(callback)),
+                st.proxies.at(handle).interfaces.size());
+        return reinterpret_cast<void*>(handle);
+    } catch (...) { return nullptr; }
+}
+
+uint64_t impl_registered_native(const char* class_name, const char* method_name) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.registered_natives.find(std::string(class_name ? class_name : "") + "#" + (method_name ? method_name : ""));
+        return it == st.registered_natives.end() ? 0 : it->second;
+    } catch (...) { return 0; }
+}
+
+uintptr_t impl_class_handle(const char* class_name) noexcept {
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        for (const auto& [handle, name] : st.classes)
+            if (name == class_name) return handle;
+        return 0;
+    } catch (...) { return 0; }
+}
+
+bool impl_dispatch_proxy(void* runnable, const char* method_name, const char* signature) noexcept {
+    ProxyRecord proxy{};
+    try {
+        auto& st = state();
+        std::lock_guard lock(st.mu);
+        const auto it = st.proxies.find(reinterpret_cast<uintptr_t>(runnable));
+        if (it == st.proxies.end()) return false;
+        proxy = it->second;
+    } catch (...) { return false; }
+
+    const uint64_t invoke_addr = impl_registered_native("bitter/jnibridge/JNIBridge", "invoke");
+    if (!invoke_addr || !proxy.callback) return false;
+    uintptr_t class_handle = 0;
+    for (void* interface_class : proxy.interfaces) {
+        if (interface_class) { class_handle = reinterpret_cast<uintptr_t>(interface_class); break; }
+    }
+    if (!class_handle) class_handle = impl_class_handle("java/lang/Runnable");
+    const uintptr_t method_handle = reinterpret_cast<uintptr_t>(impl_get_method_id(method_name, signature));
+    void* empty_args = impl_new_object_array(0);
+    if (!class_handle || !method_handle || !empty_args) return false;
+
+    using InvokeFn = void*(NA_SYSV_ABI *)(void*, void*, int64_t, void*, void*, void*);
+    const auto invoke = reinterpret_cast<InvokeFn>(static_cast<uintptr_t>(invoke_addr));
+    const auto result = invoke(const_cast<void*>(static_cast<const void*>(&g_jni_env)),
+        reinterpret_cast<void*>(impl_class_handle("bitter/jnibridge/JNIBridge")),
+        static_cast<int64_t>(proxy.callback), reinterpret_cast<void*>(class_handle),
+        reinterpret_cast<void*>(method_handle), empty_args);
+    if (std::getenv("NA_TRACE_JNI_METHODS"))
+        std::fprintf(stderr, "[na-jni-proxy] dispatched handle=%p callback=%p method=%s result=%p\n",
+            runnable, reinterpret_cast<void*>(proxy.callback), method_name, result);
+    return true;
+}
+
 uint8_t impl_iterator_has_next(void* object) noexcept {
     try {
         auto& st = state();
@@ -242,7 +375,10 @@ int32_t impl_register_natives(void* clazz, const void* methods, int32_t n_method
                 const std::string name(entries[i].name, name_len);
                 const uintptr_t fn = reinterpret_cast<uintptr_t>(entries[i].fn);
                 st.registered_natives[class_it->second + "#" + name] = fn;
-                if (std::getenv("NA_TRACE_NATIVE") && class_it->second.find("UnityPlayer") != std::string::npos) {
+                if (std::getenv("NA_TRACE_NATIVE")
+                    && (class_it->second.find("UnityPlayer") != std::string::npos
+                        || class_it->second.find("JNIBridge") != std::string::npos
+                        || class_it->second.find("ReflectionHelper") != std::string::npos)) {
                     std::fprintf(stderr, "[na-native] registered %s.%s %s at 0x%p\n",
                                  class_it->second.c_str(), name.c_str(),
                                  entries[i].signature ? entries[i].signature : "",
@@ -413,6 +549,7 @@ NA_SYSV_ABI void jni_exception_clear(void*) noexcept {}
 NA_SYSV_ABI void* jni_get_method_id(void*, void*, const char* name, const char* signature) noexcept {
     return impl_get_method_id(name, signature);
 }
+NA_SYSV_ABI void* jni_from_reflected_method(void*, void* method) noexcept { return method; }
 NA_SYSV_ABI void* jni_get_field_id(void*, void*, const char*, const char*) noexcept {
     return impl_get_field_id();
 }
@@ -438,6 +575,13 @@ NA_SYSV_ABI void jni_release_string_utf_chars(void*, void*, const char*) noexcep
 // actual app state remains in the Dalvik bridge.
 NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
+    if (name == "findLibrary") {
+        va_list args;
+        va_start(args, method);
+        void* requested_handle = va_arg(args, void*);
+        va_end(args);
+        return impl_find_library(impl_get_string_utf_chars(requested_handle));
+    }
     if (std::getenv("NA_TRACE_JNI_METHODS")) {
         const auto signature = impl_method_signature(method);
         if (name == "open" || name == "getString") {
@@ -456,6 +600,13 @@ NA_SYSV_ABI void* jni_object_method(void*, void*, void* method, ...) noexcept {
 }
 NA_SYSV_ABI void* jni_object_method_v(void*, void*, void* method, va_list args) noexcept {
     const auto name = impl_method_name(method);
+    if (name == "findLibrary") {
+        va_list copy;
+        va_copy(copy, args);
+        void* requested_handle = va_arg(copy, void*);
+        va_end(copy);
+        return impl_find_library(impl_get_string_utf_chars(requested_handle));
+    }
     if (name == "open") {
         va_list open_args;
         va_copy(open_args, args);
@@ -494,6 +645,11 @@ NA_SYSV_ABI void* jni_object_method_v(void*, void*, void* method, va_list args) 
 }
 NA_SYSV_ABI void* jni_object_method_a(void*, void*, void* method, const void* values) noexcept {
     const auto name = impl_method_name(method);
+    if (name == "findLibrary" && values) {
+        union JniValue { uint8_t z; int8_t b; uint16_t c; int16_t s; int32_t i; int64_t j; float f; double d; void* l; };
+        const auto* args = static_cast<const JniValue*>(values);
+        return impl_find_library(impl_get_string_utf_chars(args[0].l));
+    }
     if (std::getenv("NA_TRACE_JNI_METHODS"))
         std::fprintf(stderr, "[na-jni-method] object A %s %s values=%p callsite=%p\n",
             name.c_str(), impl_method_signature(method).c_str(), values, __builtin_return_address(0));
@@ -501,9 +657,50 @@ NA_SYSV_ABI void* jni_object_method_a(void*, void*, void* method, const void* va
 }
 NA_SYSV_ABI void* jni_static_object_method(void*, void*, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
+    if (name == "newInterfaceProxy") {
+        va_list args;
+        va_start(args, method);
+        const auto callback = va_arg(args, uint64_t);
+        void* interfaces = va_arg(args, void*);
+        va_end(args);
+        return impl_new_interface_proxy(callback, interfaces);
+    }
     if (std::getenv("NA_TRACE_JNI_METHODS"))
         std::fprintf(stderr, "[na-jni-method] static object %s %s callsite=%p\n",
             name.c_str(), impl_method_signature(method).c_str(), __builtin_return_address(0));
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
+}
+NA_SYSV_ABI void* jni_static_object_method_v(void*, void*, void* method, va_list args) noexcept {
+    const auto name = impl_method_name(method);
+    if (name == "newInterfaceProxy") {
+        va_list copy;
+        va_copy(copy, args);
+        const auto callback = va_arg(copy, int64_t);
+        void* interfaces = va_arg(copy, void*);
+        va_end(copy);
+        if (std::getenv("NA_TRACE_JNI_METHODS"))
+            std::fprintf(stderr, "[na-jni-method] static object V newInterfaceProxy callback=0x%llx interfaces=%p callsite=%p\n",
+                static_cast<unsigned long long>(callback), interfaces, __builtin_return_address(0));
+        return impl_new_interface_proxy(static_cast<uint64_t>(callback), interfaces);
+    } else if (std::getenv("NA_TRACE_JNI_METHODS")) {
+        std::fprintf(stderr, "[na-jni-method] static object V %s %s callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), __builtin_return_address(0));
+    }
+    return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
+}
+NA_SYSV_ABI void* jni_static_object_method_a(void*, void*, void* method, const void* values) noexcept {
+    const auto name = impl_method_name(method);
+    if (name == "newInterfaceProxy" && values) {
+        union JniValue { uint8_t z; int8_t b; uint16_t c; int16_t s; int32_t i; int64_t j; float f; double d; void* l; };
+        const auto* args = static_cast<const JniValue*>(values);
+        if (std::getenv("NA_TRACE_JNI_METHODS"))
+            std::fprintf(stderr, "[na-jni-method] static object A newInterfaceProxy callback=0x%llx interfaces=%p callsite=%p\n",
+                static_cast<unsigned long long>(args[0].j), args[1].l, __builtin_return_address(0));
+        return impl_new_interface_proxy(static_cast<uint64_t>(args[0].j), args[1].l);
+    } else if (std::getenv("NA_TRACE_JNI_METHODS")) {
+        std::fprintf(stderr, "[na-jni-method] static object A %s %s values=%p callsite=%p\n",
+            name.c_str(), impl_method_signature(method).c_str(), values, __builtin_return_address(0));
+    }
     return reinterpret_cast<void*>(impl_new_opaque_handle(name == "iterator"));
 }
 NA_SYSV_ABI void* jni_get_object_class(void*, void*) noexcept {
@@ -521,17 +718,66 @@ NA_SYSV_ABI uint8_t jni_is_instance_of(void*, void* obj, void*) noexcept {
 NA_SYSV_ABI void jni_void_method(void*, void*, void*, ...) noexcept {}
 NA_SYSV_ABI uint8_t jni_boolean_method(void*, void* object, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
-    if (std::getenv("NA_TRACE_JNI_METHODS"))
-        std::fprintf(stderr, "[na-jni-method] boolean %s %s receiver=%p method=%p callsite=%p\n",
-            name.c_str(), impl_method_signature(method).c_str(), object, method,
-            __builtin_return_address(0));
-    if (name == "post" || name == "postDelayed") return 1;
+    if (std::getenv("NA_TRACE_JNI_METHODS")) {
+        if (name == "post" || name == "postDelayed") {
+            va_list args;
+            va_start(args, method);
+            void* runnable = va_arg(args, void*);
+            const auto delay = name == "postDelayed" ? va_arg(args, int64_t) : 0;
+            va_end(args);
+            std::fprintf(stderr, "[na-jni-method] boolean %s runnable=%p delay=%lld receiver=%p callsite=%p\n",
+                name.c_str(), runnable, static_cast<long long>(delay), object,
+                __builtin_return_address(0));
+        } else {
+            std::fprintf(stderr, "[na-jni-method] boolean %s %s receiver=%p method=%p callsite=%p\n",
+                name.c_str(), impl_method_signature(method).c_str(), object, method,
+                __builtin_return_address(0));
+        }
+    }
+    if (name == "post" || name == "postDelayed") {
+        va_list args;
+        va_start(args, method);
+        void* runnable = va_arg(args, void*);
+        va_end(args);
+        (void)impl_dispatch_proxy(runnable, "run", "()V");
+        return 1;
+    }
     if (name == "isFinishing" || name == "isDestroyed" || name == "isChangingConfigurations"
         || name == "isInMultiWindowMode" || name == "isInPictureInPictureMode"
         || name == "initializeGoogleAr" || name == "containsKey" || name == "getBoolean") return 0;
     if (name == "hasWindowFocus" || name == "isShown" || name == "isAttachedToWindow") return 1;
     if (name == "hasNext") return impl_iterator_has_next(object);
     return 0;
+}
+NA_SYSV_ABI uint8_t jni_boolean_method_v(void* env, void* object, void* method, va_list args) noexcept {
+    const auto name = impl_method_name(method);
+    if (name == "post" || name == "postDelayed") {
+        va_list copy;
+        va_copy(copy, args);
+        void* runnable = va_arg(copy, void*);
+        const auto delay = name == "postDelayed" ? va_arg(copy, int64_t) : 0;
+        va_end(copy);
+        if (std::getenv("NA_TRACE_JNI_METHODS"))
+            std::fprintf(stderr, "[na-jni-method] boolean V %s runnable=%p delay=%lld receiver=%p callsite=%p\n",
+                name.c_str(), runnable, static_cast<long long>(delay), object, __builtin_return_address(0));
+        (void)impl_dispatch_proxy(runnable, "run", "()V");
+        return 1;
+    }
+    return jni_boolean_method(env, object, method);
+}
+NA_SYSV_ABI uint8_t jni_boolean_method_a(void* env, void* object, void* method, const void* values) noexcept {
+    const auto name = impl_method_name(method);
+    if ((name == "post" || name == "postDelayed") && values) {
+        union JniValue { uint8_t z; int8_t b; uint16_t c; int16_t s; int32_t i; int64_t j; float f; double d; void* l; };
+        const auto* args = static_cast<const JniValue*>(values);
+        const auto delay = name == "postDelayed" ? args[1].j : 0;
+        if (std::getenv("NA_TRACE_JNI_METHODS"))
+            std::fprintf(stderr, "[na-jni-method] boolean A %s runnable=%p delay=%lld receiver=%p callsite=%p\n",
+                name.c_str(), args[0].l, static_cast<long long>(delay), object, __builtin_return_address(0));
+        (void)impl_dispatch_proxy(args[0].l, "run", "()V");
+        return 1;
+    }
+    return jni_boolean_method(env, object, method);
 }
 NA_SYSV_ABI int32_t jni_int_method(void*, void*, void* method, ...) noexcept {
     const auto name = impl_method_name(method);
@@ -541,13 +787,17 @@ NA_SYSV_ABI int32_t jni_int_method(void*, void*, void* method, ...) noexcept {
     if (name == "getWidth" || name == "getHeight") return 820;
     return 0;
 }
-NA_SYSV_ABI void* jni_new_object_array(void*, int32_t, void*, void*) noexcept {
-    return reinterpret_cast<void*>(kJniOpaqueObject + 2);
+NA_SYSV_ABI void* jni_new_object_array(void*, int32_t length, void*, void* initial) noexcept {
+    void* array = impl_new_object_array(length);
+    if (initial) for (int32_t i = 0; i < length; ++i) impl_set_object_array_element(array, i, initial);
+    return array;
 }
-NA_SYSV_ABI void* jni_get_object_array_element(void*, void*, int32_t) noexcept {
-    return reinterpret_cast<void*>(kJniOpaqueObject);
+NA_SYSV_ABI void* jni_get_object_array_element(void*, void* array, int32_t index) noexcept {
+    return impl_get_object_array_element(array, index);
 }
-NA_SYSV_ABI void jni_set_object_array_element(void*, void*, int32_t, void*) noexcept {}
+NA_SYSV_ABI void jni_set_object_array_element(void*, void* array, int32_t index, void* value) noexcept {
+    impl_set_object_array_element(array, index, value);
+}
 
 NA_SYSV_ABI int32_t jni_register_natives(void*, void* clazz, const void* methods, int32_t n_methods) noexcept {
     return impl_register_natives(clazz, methods, n_methods);
@@ -565,7 +815,8 @@ NA_SYSV_ABI int64_t jni_get_direct_buffer_capacity(void*, void* buf) noexcept {
     return impl_get_direct_buffer_capacity(buf);
 }
 NA_SYSV_ABI int32_t jni_get_array_length(void*, void* array) noexcept {
-    return impl_array_length(array);
+    const int32_t object_length = impl_object_array_length(array);
+    return object_length >= 0 ? object_length : impl_array_length(array);
 }
 NA_SYSV_ABI int64_t* jni_get_long_array_elements(void*, void* array, uint8_t* is_copy) noexcept {
     return static_cast<int64_t*>(impl_array_elements(array, sizeof(int64_t), is_copy));
@@ -604,6 +855,7 @@ void init_tables() {
     }(std::make_index_sequence<std::size(g_env_vtable)>{});
     g_env_vtable[4] = reinterpret_cast<void*>(&jni_get_version);
     g_env_vtable[6] = reinterpret_cast<void*>(&jni_find_class);
+    g_env_vtable[7] = reinterpret_cast<void*>(&jni_from_reflected_method);
     g_env_vtable[15] = reinterpret_cast<void*>(&jni_exception_occurred);
     g_env_vtable[16] = reinterpret_cast<void*>(&jni_exception_describe);
     g_env_vtable[17] = reinterpret_cast<void*>(&jni_exception_clear);
@@ -623,8 +875,8 @@ void init_tables() {
     g_env_vtable[35] = reinterpret_cast<void*>(&jni_object_method_v);
     g_env_vtable[36] = reinterpret_cast<void*>(&jni_object_method_a);
     g_env_vtable[37] = reinterpret_cast<void*>(&jni_boolean_method);
-    g_env_vtable[38] = reinterpret_cast<void*>(&jni_boolean_method);
-    g_env_vtable[39] = reinterpret_cast<void*>(&jni_boolean_method);
+    g_env_vtable[38] = reinterpret_cast<void*>(&jni_boolean_method_v);
+    g_env_vtable[39] = reinterpret_cast<void*>(&jni_boolean_method_a);
     g_env_vtable[49] = reinterpret_cast<void*>(&jni_int_method);
     g_env_vtable[50] = reinterpret_cast<void*>(&jni_int_method);
     g_env_vtable[51] = reinterpret_cast<void*>(&jni_int_method);
@@ -632,8 +884,8 @@ void init_tables() {
     g_env_vtable[62] = reinterpret_cast<void*>(&jni_void_method);
     g_env_vtable[63] = reinterpret_cast<void*>(&jni_void_method);
     g_env_vtable[114] = reinterpret_cast<void*>(&jni_static_object_method);
-    g_env_vtable[115] = reinterpret_cast<void*>(&jni_static_object_method);
-    g_env_vtable[116] = reinterpret_cast<void*>(&jni_static_object_method);
+    g_env_vtable[115] = reinterpret_cast<void*>(&jni_static_object_method_v);
+    g_env_vtable[116] = reinterpret_cast<void*>(&jni_static_object_method_a);
     g_env_vtable[117] = reinterpret_cast<void*>(&jni_boolean_method);
     g_env_vtable[118] = reinterpret_cast<void*>(&jni_boolean_method);
     g_env_vtable[119] = reinterpret_cast<void*>(&jni_boolean_method);

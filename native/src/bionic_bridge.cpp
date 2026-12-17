@@ -124,6 +124,49 @@ bool copy_guest_file(const char* path, std::vector<uint8_t>& bytes) {
         bytes.assign(cmdline, cmdline + sizeof(cmdline));
         return true;
     }
+    if (name == "/proc/stat") {
+        static constexpr char proc_stat[] =
+            "cpu  120 0 80 98200 0 0 0 0 0 0\n"
+            "cpu0 120 0 80 98200 0 0 0 0 0 0\n"
+            "intr 0\nctxt 0\nbtime 1700000000\n"
+            "processes 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n";
+        bytes.assign(proc_stat, proc_stat + sizeof(proc_stat) - 1);
+        return true;
+    }
+    if (name == "/proc/meminfo") {
+        static constexpr char meminfo[] =
+            "MemTotal:        8388608 kB\nMemFree:         6291456 kB\n"
+            "MemAvailable:    7340032 kB\nBuffers:          131072 kB\n"
+            "Cached:           524288 kB\nSwapCached:            0 kB\n"
+            "Active:           262144 kB\nInactive:         393216 kB\n"
+            "SwapTotal:             0 kB\nSwapFree:              0 kB\n";
+        bytes.assign(meminfo, meminfo + sizeof(meminfo) - 1);
+        return true;
+    }
+    if (name == "/proc/self/status") {
+        static constexpr char status[] =
+            "Name:\tSubwaySurf\nState:\tR (running)\nTgid:\t1000\nPid:\t1000\n"
+            "PPid:\t1\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n"
+            "VmPeak:\t  524288 kB\nVmSize:\t  524288 kB\nVmRSS:\t   65536 kB\nThreads:\t8\n";
+        bytes.assign(status, status + sizeof(status) - 1);
+        return true;
+    }
+    if (name == "/proc/uptime") {
+        static constexpr char uptime[] = "12345.67 98765.43\n";
+        bytes.assign(uptime, uptime + sizeof(uptime) - 1);
+        return true;
+    }
+    if (name == "/proc/loadavg") {
+        static constexpr char loadavg[] = "0.00 0.01 0.05 1/128 1000\n";
+        bytes.assign(loadavg, loadavg + sizeof(loadavg) - 1);
+        return true;
+    }
+    if (name == "/proc/version") {
+        static constexpr char version[] =
+            "Linux version 5.10.0-nativeapk (NativeAPK) (gcc) #1 SMP\n";
+        bytes.assign(version, version + sizeof(version) - 1);
+        return true;
+    }
     if (name == "/sys/devices/system/cpu/present"
         || name == "/sys/devices/system/cpu/possible"
         || name == "/sys/devices/system/cpu/online") {
@@ -226,8 +269,13 @@ bool guest_asset_exists(const char* path, size_t* size = nullptr) {
     if (size) *size = bytes.size();
     return true;
 }
+bool is_proc_path(const char* path) {
+    if (!path) return false;
+    const std::string_view value(path);
+    return value == "/proc" || value == "/proc/" || value.starts_with("/proc/");
+}
 NA_SYSV_ABI int shim_access(const char* path, int mode) {
-    if (guest_asset_exists(path)) return 0;
+    if (guest_asset_exists(path) || is_proc_path(path)) return 0;
 #if defined(_WIN32)
     return path ? ::_access(path, mode) : -1;
 #else
@@ -235,6 +283,15 @@ NA_SYSV_ABI int shim_access(const char* path, int mode) {
 #endif
 }
 NA_SYSV_ABI int shim_stat(const char* path, void* out) {
+    if (out && is_proc_path(path)) {
+        auto* bytes = static_cast<uint8_t*>(out);
+        std::memset(bytes, 0, 96);
+        const uint32_t mode = (path && std::strcmp(path, "/proc") == 0) ? 0040555u : 0100444u;
+        std::memcpy(bytes + 16, &mode, sizeof(mode));
+        if (std::getenv("NA_TRACE_NATIVE"))
+            std::fprintf(stderr, "[na-vfs] stat procfs %s\n", path);
+        return 0;
+    }
     size_t size = 0;
     if (!out || !guest_asset_exists(path, &size)) return -1;
     auto* bytes = static_cast<uint8_t*>(out);
@@ -243,6 +300,20 @@ NA_SYSV_ABI int shim_stat(const char* path, void* out) {
     const uint32_t length = static_cast<uint32_t>(std::min<size_t>(size, 0xffffffffu));
     std::memcpy(bytes + 16, &mode, sizeof(mode));
     std::memcpy(bytes + 44, &length, sizeof(length));
+    return 0;
+}
+NA_SYSV_ABI int shim_statfs(const char* path, void* out) {
+    if (!out || !is_proc_path(path)) return -1;
+    // i386 Linux struct statfs starts with eight 32-bit counters, fsid[2],
+    // namelen, frsize, flags and four spare words (64 bytes total).
+    auto* fields = static_cast<uint32_t*>(out);
+    std::memset(fields, 0, 64);
+    fields[0] = 0x9fa0; // PROC_SUPER_MAGIC
+    fields[1] = 4096;
+    fields[9] = 255; // f_namelen
+    fields[10] = 4096; // f_frsize
+    if (std::getenv("NA_TRACE_NATIVE"))
+        std::fprintf(stderr, "[na-vfs] statfs %s -> procfs (0x9fa0)\n", path);
     return 0;
 }
 NA_SYSV_ABI int shim_fstat(int fd, void* out) {
@@ -353,7 +424,6 @@ NA_SYSV_ABI long shim_sysconf(int name) {
 }
 #if defined(_WIN32)
 NA_SYSV_ABI void* shim_mmap(void* hint, size_t length, int prot, int flags, int fd, int32_t offset) {
-    (void)prot;
     (void)offset;
     constexpr int kMapAnonymous = 0x20;
     if (length == 0 || (flags & kMapAnonymous) == 0 || fd != -1)
@@ -362,8 +432,21 @@ NA_SYSV_ABI void* shim_mmap(void* hint, size_t length, int prot, int flags, int 
     if (length > SIZE_MAX - (page - 1)) return reinterpret_cast<void*>(static_cast<uintptr_t>(-1));
     const size_t rounded = (length + page - 1) & ~(page - 1);
     void* requested = (flags & 0x10) ? hint : nullptr; // MAP_FIXED
-    void* mapped = ::VirtualAlloc(requested, rounded, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD protection = PAGE_NOACCESS;
+    const bool readable = (prot & 0x1) != 0;
+    const bool writable = (prot & 0x2) != 0;
+    const bool executable = (prot & 0x4) != 0;
+    if (executable && writable) protection = PAGE_EXECUTE_READWRITE;
+    else if (executable && readable) protection = PAGE_EXECUTE_READ;
+    else if (executable) protection = PAGE_EXECUTE;
+    else if (writable) protection = PAGE_READWRITE;
+    else if (readable) protection = PAGE_READONLY;
+    void* mapped = ::VirtualAlloc(requested, rounded, MEM_RESERVE | MEM_COMMIT, protection);
     if (!mapped) return reinterpret_cast<void*>(static_cast<uintptr_t>(-1)); // MAP_FAILED
+    if (executable && std::getenv("NA_TRACE_NATIVE")) {
+        std::fprintf(stderr, "[na-native] mmap executable length=0x%zx prot=0x%x -> %p\n",
+                     length, prot, mapped);
+    }
     if (std::getenv("NA_TRACE_NATIVE") && length >= 64 * 1024 * 1024) {
         std::fprintf(stderr, "[na-native] mmap length=0x%zx -> %p\n", length, mapped);
     }
@@ -815,6 +898,7 @@ const SymbolEntry kBuiltinSymbols[] = {
     SYM_ENTRY("access", &shim_access, Io),
     SYM_ENTRY("stat", &shim_stat, Io),
     SYM_ENTRY("stat64", &shim_stat, Io),
+    SYM_ENTRY("statfs", &shim_statfs, Io),
     SYM_ENTRY("fstat", &shim_fstat, Io),
     SYM_ENTRY("fstat64", &shim_fstat, Io),
 #if defined(_WIN32)
